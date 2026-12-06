@@ -3,8 +3,8 @@
 **Submission Header:** Problem 1 – High-Precision Bond Pricing Engine
 **Candidate Name:** [FULL NAME]
 **Institution & Roll Identifier:** [COLLEGE NAME | ROLL NUMBER]
-**GitHub Repository Link:** [URL]
-**Target Commit Hash:** [SHA]
+**GitHub Repository Link:** https://github.com/Akshat-Balariya/bond-pricing-engine
+**Target Commit Hash:** 4a7ceb39a482758138b3fdc8281898a6d734bd10
 
 ## 1. Problem Definition
 Price fixed-income instruments deterministically and fast: from a term sheet (coupon, frequency, day count, business-day rule, stubs, amortization) and a settlement date, produce the cash-flow schedule, accrued interest, clean/dirty price, yield to maturity, and risk (duration, convexity, DV01, price-yield elasticity). "Price elasticity of demand" is ambiguous in the brief; I interpret it as price sensitivity to yield, d ln P / d ln(1+y/f).
