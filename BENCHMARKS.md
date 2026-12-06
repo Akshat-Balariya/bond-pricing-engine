@@ -23,66 +23,62 @@ Laptop-class hybrid CPU, not pinned, not isolated; expect a few percent run-to-r
 
 ## Results
 
+All figures below were re-measured on 2026-12-06 with the laptop on AC power (Windows "High performance" plan, no cargo/rustc running), on commit `3aebce7`. An earlier run on battery was about 3x slower and is superseded.
+
 ### End-to-end CLI, 100k bonds (`bond-engine price`)
 
-"Pricing time" is what the CLI prints (parallel price_batch only; excludes CSV parse and write). "Wall" is the whole process (PowerShell Measure-Command, 3 runs).
+"Pricing time" is what the CLI prints (parallel price_batch only; excludes CSV parse and write). "Wall" is the whole process (PowerShell Measure-Command, one run each).
 
-| Threads | Pricing time | Pricing throughput | Wall (parse + price + write) |
+| Threads | Pricing time (3 runs) | Pricing throughput | Wall (parse + price + write) |
 |---|---|---|---|
-| 1 | 1239 ms | 80.7k bonds/s | 2.15 - 2.49 s |
-| 2 | ~695 ms | ~144k bonds/s | - |
-| 4 | ~367 ms | ~272k bonds/s | - |
-| 8 | ~200 ms | ~495k bonds/s | - |
-| 16 | ~160 ms | ~623k bonds/s | - |
-| 32 (default) | 119 - 123 ms | 811k - 838k bonds/s | 1.08 - 1.11 s |
+| 1 | 361 - 366 ms | 273k - 277k bonds/s | 0.61 s |
+| 32 (default) | 37 - 43 ms | 2.30M - 2.67M bonds/s | 0.34 s |
 
-Output at 1 thread and default threads is byte-identical (`cmp`), i.e. parallelism is deterministic.
-
-Thread scaling: 1 -> 8 threads is 6.1x; 1 -> 32 is ~10.3x. The 32 logical threads include 16 slower E-cores / hyperthreads, so sub-linear scaling is expected on this CPU.
+Pricing speedup from 1 to 32 threads is about 9.5x (hybrid CPU: 16 of the 32 logical threads are E-cores / hyperthreads, so sub-linear scaling is expected). Output at 1 thread and default threads is byte-identical (verified on the earlier run with `cmp`).
 
 ### Criterion (`cargo bench`, in-memory, no I/O)
 
 | Benchmark | Time | Throughput |
 |---|---|---|
-| schedule build, 10y semiannual | 5.28 us | 189k/s |
-| schedule build, 30y monthly (360 flows) | 75.9 us | 13.2k/s |
-| dirty price from yield, 10y semi (20 flows) | 215 ns | 4.65M/s |
-| dirty price from yield, 30y monthly | 1.18 us | 847k/s |
-| yield from clean price, 10y semi | 1.16 us | 865k/s |
-| risk (Mac/mod dur, convexity, DV01), 10y semi | 285 ns | 3.5M/s |
-| price_batch, 1,000 bonds | 2.59 ms | 386k bonds/s |
-| price_batch, 10,000 bonds | 16.1 ms | 621k bonds/s |
-| price_batch, 100,000 bonds | 145.7 ms | 687k bonds/s |
+| schedule build, 10y semiannual | 1.45 us | 690k/s |
+| schedule build, 30y monthly (360 flows) | 20.2 us | 49.5k/s |
+| dirty price from yield, 10y semi (20 flows) | 58 ns | 17.1M/s |
+| dirty price from yield, 30y monthly | 319 ns | 3.1M/s |
+| yield from clean price, 10y semi | 307 ns | 3.3M/s |
+| risk (Mac/mod dur, convexity, DV01), 10y semi | 77 ns | 13M/s |
+| price_batch, 1,000 bonds | 431 us | 2.32M bonds/s |
+| price_batch, 10,000 bonds | 3.59 ms | 2.79M bonds/s |
+| price_batch, 100,000 bonds | 33.5 ms | 2.98M bonds/s |
 
-(Criterion central estimates; `sample_size` 10-30, ~1-2 s measurement each. The in-bench generator uses its own LCG and a slightly different mix than `gen_data.py`, so `price_batch/100000` is not directly the same workload as the CLI row above.)
+(Criterion central estimates; `sample_size` 10-30, ~1-2 s measurement each. The in-bench generator uses its own LCG and a slightly different mix than `gen_data.py`, so `price_batch/100000` is not the same workload as the CLI row above.)
 
 ### Python baseline (like-for-like subset)
 
 `bench/baseline.py` can only price semiannual 30/360 and annual ACT/ACT coupon bonds: 11,444 of the 100,000 rows. For those it builds the coupon schedule, computes accrued, and either prices from yield or solves yield from clean price by bisection (60 iterations max). It does NOT compute risk measures and applies no business-day adjustment.
 
-To compare fairly, the same 11,444 rows were written to a subset CSV and run through the Rust CLI:
+The same 11,444 rows were written to a subset CSV and run through the Rust CLI:
 
 | Implementation | Time for 11,444 bonds | Throughput | Speedup vs Python |
 |---|---|---|---|
-| Python baseline (1 core) | 1.26 s | 9.05k - 9.09k bonds/s | 1x |
-| Rust engine, 1 thread | 94.1 - 94.4 ms | 121k - 122k bonds/s | ~13x |
-| Rust engine, 32 threads | 21.9 - 24.7 ms | 463k - 522k bonds/s | ~51 - 58x |
+| Python baseline (1 core) | 374 - 380 ms | 30.1k - 30.6k bonds/s | 1x |
+| Rust engine, 1 thread | 25.6 - 27.5 ms | 417k - 448k bonds/s | ~14x |
+| Rust engine, 32 threads | 4.8 - 5.6 ms | 2.06M - 2.37M bonds/s | ~68 - 77x |
 
-The Rust side does strictly more work per bond (full risk set: Macaulay/modified duration, convexity, DV01, elasticity; business-day-adjusted pay dates), so the speedup is conservative on that axis. One bias favours Rust: Rust pricing time excludes CSV parsing, while the Python timed loop includes ISO-date and float string parsing of each row (small relative to the pricing loop, but it does favour Rust slightly). Reported speedups are for pricing compute only, not end-to-end wall time.
+The Rust side does strictly more work per bond (full risk set: Macaulay/modified duration, convexity, DV01, elasticity; business-day-adjusted pay dates), so the speedup is conservative on that axis. One bias favours Rust: Rust pricing time excludes CSV parsing, while the Python timed loop includes ISO-date and float string parsing of each row. Reported speedups are for pricing compute only, not end-to-end wall time.
 
-Correctness cross-check: on unadjusted-BDC semiannual yield-quoted rows, Python and Rust clean prices match to ~1e-11 per 100 (median); they differ by up to ~0.04 per 100 only on bonds with month-end maturities, where the engine applies its end-of-month rule and the baseline does not.
+Correctness cross-check (earlier run): on unadjusted-BDC semiannual yield-quoted rows, Python and Rust clean prices match to ~1e-11 per 100 (median); they differ by up to ~0.04 per 100 only on bonds with month-end maturities, where the engine applies its end-of-month rule and the baseline does not.
 
 ## Findings / hot spots
 
-- Schedule construction dominates compute: ~5.3 us per 10y semiannual bond versus 0.2 us for a price evaluation and ~1.2 us for a full yield solve. At ~12.4 us/bond single-threaded across the mixed book, schedule build is the majority of per-bond cost (30y monthly bonds take ~76 us just to build).
-- End-to-end wall time is dominated by I/O, not pricing: at default threads pricing is ~0.12 s of a ~1.1 s run, so ~0.95 s (parse + 10-decimal formatting + write of 100k rows) is single-threaded CSV work. Further pricing speedups barely move the CLI wall time; parallel parsing / faster float formatting would.
-- Small batches under-use the machine: price_batch at 1k bonds reaches 386k/s versus ~690k/s at 100k (rayon fork/join overhead and ramp-up).
-- Yield solve (~1.16 us, ~5 price evaluations' worth) is cheap relative to schedule build; caching schedules would help only if bonds are re-priced repeatedly (e.g. scenario/risk ladders).
+- Schedule construction dominates compute: ~1.45 us per 10y semiannual bond versus 58 ns for a price evaluation and ~307 ns for a full yield solve (30y monthly bonds take ~20 us just to build). Single-threaded the mixed book averages ~3.6 us per bond.
+- End-to-end wall time is dominated by I/O, not pricing: at default threads pricing is ~0.04 s of a ~0.34 s run, so ~0.3 s (parse + 10-decimal formatting + write of 100k rows) is single-threaded CSV work. Further pricing speedups barely move CLI wall time; parallel parsing / faster float formatting would.
+- Small batches under-use the machine: price_batch at 1k bonds reaches 2.3M/s versus ~3.0M/s at 100k (rayon fork/join overhead and ramp-up).
+- Yield solve (~5 price evaluations' worth) is cheap relative to schedule build; caching schedules would help only if bonds are re-priced repeatedly (e.g. scenario/risk ladders).
 
 ## Methodology and caveats
 
 - Criterion benchmarks use `black_box` on inputs, weekends-only calendar, settle 2026-12-09; the batch benchmarks use `iter_batched` with `PerIteration` and a pre-built request vector, so only `price_batch` is timed.
-- CLI figures come from the binary's own timer plus an external wall-clock; each configuration was run 3 times; values marked `~` are approximate (read from the 3 runs, which agreed within ~5%).
+- CLI figures come from the binary's own timer plus an external wall-clock; pricing-time rows show 3 runs; wall times are a single run.
 - Python baseline is single-threaded CPython 3.14 with no numpy/JIT; a numpy-vectorized or Numba implementation would be considerably faster than this naive loop and would narrow the gap. The speedup figure compares against deliberately straightforward code.
 - The Python baseline uses simplified conventions (no calendars, no end-of-month rule, ACT/ACT as actual/actual-in-period) and covers ~11% of the generated rows; no speedup is claimed for the other ~89% of rows.
 - Results are from one machine with a hybrid CPU under normal desktop load; absolute numbers will vary, ratios are more portable.
