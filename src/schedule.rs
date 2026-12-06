@@ -1,0 +1,345 @@
+//! CONTRACT (frozen signatures; owner: agent "schedule").
+//! Bond definition + cash-flow schedule generation.
+//! Rules: coupon dates are generated BACKWARD from maturity (end-of-month rule applies if maturity
+//! is month-end), step = 12/freq months. If the first period is shorter than regular, it is a short
+//! front stub (coupon pro-rated by day-count fraction). `first_coupon`, if given, overrides the
+//! first coupon date (long/short front stub). Pay dates are business-day adjusted via the calendar
+//! and `bdc`; accrual periods stay UNADJUSTED. Zero-coupon: single flow at maturity.
+//! Amortization: `amortization` lists (date, fraction of ORIGINAL face repaid); the remainder is
+//! repaid at maturity. Coupons accrue on outstanding notional. Fractions must sum to < 1.
+
+use crate::calendar::{BusinessDayConv, Calendar};
+use crate::date::Date;
+use crate::daycount::DayCount;
+use crate::date::days_in_month;
+use crate::daycount::{year_fraction, year_fraction_icma};
+use crate::error::{Error, Result};
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
+pub enum Frequency {
+    /// Single payment at maturity (zero-coupon / discount instruments).
+    AtMaturity,
+    Annual,
+    SemiAnnual,
+    Quarterly,
+    Monthly,
+}
+
+impl Frequency {
+    /// 0 for AtMaturity, else 1/2/4/12.
+    pub fn per_year(self) -> u32 {
+        match self {
+            Frequency::AtMaturity => 0,
+            Frequency::Annual => 1,
+            Frequency::SemiAnnual => 2,
+            Frequency::Quarterly => 4,
+            Frequency::Monthly => 12,
+        }
+    }
+    /// Case-insensitive parse of common frequency spellings.
+    pub fn parse(s: &str) -> Option<Frequency> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "annual" | "1" | "a" | "yearly" => Some(Frequency::Annual),
+            "semi" | "semiannual" | "semi-annual" | "semi_annual" | "2" | "s" => {
+                Some(Frequency::SemiAnnual)
+            }
+            "quarterly" | "4" | "q" => Some(Frequency::Quarterly),
+            "monthly" | "12" | "m" => Some(Frequency::Monthly),
+            "zero" | "at_maturity" | "maturity" | "0" => Some(Frequency::AtMaturity),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Bond {
+    pub id: String,
+    pub face: f64,
+    /// Annual coupon rate as decimal (0.075 = 7.5%).
+    pub coupon_rate: f64,
+    pub issue_date: Date,
+    pub maturity: Date,
+    pub freq: Frequency,
+    pub day_count: DayCount,
+    pub bdc: BusinessDayConv,
+    pub first_coupon: Option<Date>,
+    pub amortization: Vec<(Date, f64)>,
+}
+
+impl Bond {
+    /// Validate: face>0, coupon>=0, issue<maturity, amortization dates strictly inside
+    /// (issue, maturity) and strictly increasing, fractions each in (0,1) with sum < 1,
+    /// `first_coupon` (if any) strictly inside (issue, maturity).
+    ///
+    /// Choice: `Frequency::AtMaturity` requires `coupon_rate == 0`, no `first_coupon`, and no
+    /// amortization (coupon is NOT silently ignored).
+    pub fn validate(&self) -> Result<()> {
+        let bad = |m: String| Err(Error::InvalidBond(format!("{}: {}", self.id, m)));
+        if !(self.face.is_finite() && self.face > 0.0) {
+            return bad(format!("face must be positive and finite, got {}", self.face));
+        }
+        if !(self.coupon_rate.is_finite() && self.coupon_rate >= 0.0) {
+            return bad(format!("coupon_rate must be >= 0 and finite, got {}", self.coupon_rate));
+        }
+        if self.issue_date >= self.maturity {
+            return bad(format!(
+                "issue date {} must be before maturity {}",
+                self.issue_date, self.maturity
+            ));
+        }
+        if self.freq == Frequency::AtMaturity {
+            if self.coupon_rate != 0.0 {
+                return bad("at-maturity (zero) bond must have coupon_rate 0".to_string());
+            }
+            if self.first_coupon.is_some() {
+                return bad("at-maturity bond cannot have a first_coupon date".to_string());
+            }
+            if !self.amortization.is_empty() {
+                return bad("at-maturity bond cannot amortize".to_string());
+            }
+        }
+        if let Some(fc) = self.first_coupon {
+            if fc <= self.issue_date || fc >= self.maturity {
+                return bad(format!(
+                    "first_coupon {} must be strictly between issue {} and maturity {}",
+                    fc, self.issue_date, self.maturity
+                ));
+            }
+        }
+        let mut total = 0.0;
+        let mut prev = self.issue_date;
+        for &(d, f) in &self.amortization {
+            if d <= prev {
+                return bad(format!(
+                    "amortization date {} must be after {} (dates sorted, unique, after issue)",
+                    d, prev
+                ));
+            }
+            if d >= self.maturity {
+                return bad(format!("amortization date {} must be before maturity {}", d, self.maturity));
+            }
+            if !(f.is_finite() && f > 0.0 && f < 1.0) {
+                return bad(format!("amortization fraction {} on {} must be in (0,1)", f, d));
+            }
+            total += f;
+            prev = d;
+        }
+        if total >= 1.0 - 1e-12 {
+            return bad(format!("amortization fractions sum to {} which must be < 1", total));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CashFlow {
+    /// Business-day-adjusted payment date.
+    pub pay_date: Date,
+    /// Unadjusted accrual period [period_start, period_end).
+    pub period_start: Date,
+    pub period_end: Date,
+    /// Regular (unadjusted) schedule date that starts the regular reference period (for ICMA); equals period_start unless stub.
+    pub ref_start: Date,
+    pub ref_end: Date,
+    /// Notional outstanding during the period (absolute currency units, face-based).
+    pub notional: f64,
+    pub coupon: f64,
+    pub principal: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Schedule {
+    pub flows: Vec<CashFlow>,
+}
+
+/// Regular grid date `k` periods before maturity (k = 0 is maturity). Month-end maturities
+/// snap every grid date to the end of its month; otherwise dates clamp to the month length.
+#[inline]
+fn grid(mat: Date, eom: bool, step: i32, k: i32) -> Date {
+    let d = mat.add_months(-(k * step));
+    if eom {
+        let (y, m, _) = d.ymd();
+        Date::from_ymd(y, m, days_in_month(y, m)).unwrap_or(d)
+    } else {
+        d
+    }
+}
+
+/// Builds the cash-flow schedule.
+///
+/// Rules and choices:
+/// * Dates run backward from maturity (`step = 12/freq` months, end-of-month rule if maturity is
+///   a month end). With no `first_coupon` the first period is the short stub `[issue, first grid
+///   date after issue]`. With `first_coupon = fc`, grid dates `<= fc` are dropped and `fc` is the
+///   first coupon date (long stub if grid dates were dropped, otherwise short/irregular).
+/// * Accrual fraction: ACT/ACT ICMA and 30/360 (US and E) use quasi-periods walked back from the
+///   period end, so regular periods give exactly `1/freq`; a long first period sums its
+///   quasi-period fractions. Other conventions use `year_fraction(dc, start, end)`.
+/// * `ref_start`/`ref_end` is the regular (quasi) period containing `period_start`
+///   (equal to the period itself for regular periods).
+/// * Amortization dates must coincide with schedule period-end dates (otherwise InvalidBond);
+///   principal = fraction of ORIGINAL face, remainder at maturity. Coupon = outstanding * rate * frac.
+/// * Zero-coupon (`AtMaturity`): single flow at maturity with coupon 0.
+pub fn build_schedule(bond: &Bond, cal: &Calendar) -> Result<Schedule> {
+    bond.validate()?;
+    let mat = bond.maturity;
+    let issue = bond.issue_date;
+
+    if bond.freq == Frequency::AtMaturity {
+        return Ok(Schedule {
+            flows: vec![CashFlow {
+                pay_date: cal.adjust(mat, bond.bdc),
+                period_start: issue,
+                period_end: mat,
+                ref_start: issue,
+                ref_end: mat,
+                notional: bond.face,
+                coupon: 0.0,
+                principal: bond.face,
+            }],
+        });
+    }
+
+    let fpy = bond.freq.per_year();
+    let step = (12 / fpy) as i32;
+    let eom = mat.is_end_of_month();
+    let g = |k: i32| grid(mat, eom, step, k);
+
+    // Period end dates, built descending then reversed.
+    let months = (issue.days_until(mat) / 28 + 2) as usize;
+    let mut ends: Vec<Date> = Vec::with_capacity(months / step as usize + 2);
+    ends.push(mat);
+    let lower = bond.first_coupon.unwrap_or(issue);
+    let mut k = 1;
+    loop {
+        let d = g(k);
+        if d <= lower {
+            break;
+        }
+        ends.push(d);
+        k += 1;
+    }
+    if let Some(fc) = bond.first_coupon {
+        ends.push(fc);
+    }
+    ends.reverse();
+
+    let n = ends.len();
+    let mut flows: Vec<CashFlow> = Vec::with_capacity(n);
+    let mut outstanding = bond.face;
+    let mut amort = bond.amortization.iter().peekable();
+    let mut start = issue;
+
+    for (i, &end) in ends.iter().enumerate() {
+        // Quasi-period back-grid anchored at the period end.
+        let on_grid = if i == 0 && bond.first_coupon.is_some() {
+            let mut kk = 0;
+            while g(kk) > end {
+                kk += 1;
+            }
+            if g(kk) == end { Some(kk) } else { None }
+        } else {
+            Some((n - 1 - i) as i32)
+        };
+        let back = |j: i32| -> Date {
+            match on_grid {
+                Some(kk) => g(kk + j),
+                None => {
+                    let d = end.add_months(-(j * step));
+                    if end.is_end_of_month() {
+                        let (y, m, _) = d.ymd();
+                        Date::from_ymd(y, m, days_in_month(y, m)).unwrap_or(d)
+                    } else {
+                        d
+                    }
+                }
+            }
+        };
+
+        let use_walk = matches!(
+            bond.day_count,
+            DayCount::ActActICMA | DayCount::Thirty360US | DayCount::Thirty360E
+        );
+        let mut frac_icma = 0.0;
+        let mut quasi = 0usize;
+        let ref_s;
+        let ref_e;
+        {
+            let mut rs: Date;
+            let mut re: Date;
+            let mut seg_end = end;
+            let mut j = 0;
+            loop {
+                let qs = back(j + 1);
+                let qe = back(j);
+                let seg_start = if start > qs { start } else { qs };
+                if use_walk && bond.day_count == DayCount::ActActICMA {
+                    frac_icma += year_fraction_icma(seg_start, seg_end, qs, qe, fpy);
+                }
+                quasi += 1;
+                rs = qs;
+                re = qe;
+                if qs <= start {
+                    break;
+                }
+                seg_end = qs;
+                j += 1;
+            }
+            ref_s = rs;
+            ref_e = re;
+        }
+        let regular = quasi == 1 && ref_s == start && ref_e == end;
+        let frac = match bond.day_count {
+            DayCount::ActActICMA => frac_icma,
+            DayCount::Thirty360US | DayCount::Thirty360E if regular => 1.0 / fpy as f64,
+            dc => year_fraction(dc, start, end),
+        };
+
+        let coupon = outstanding * bond.coupon_rate * frac;
+        let notional = outstanding;
+        let principal = if i + 1 == n {
+            // Any amortization date must already have been consumed by earlier periods.
+            outstanding
+        } else {
+            let mut p = 0.0;
+            while let Some(&&(ad, f)) = amort.peek() {
+                if ad == end {
+                    p += f * bond.face;
+                    amort.next();
+                } else {
+                    break;
+                }
+            }
+            p
+        };
+        // Amortization dates passed over without matching a period end are invalid.
+        if let Some(&&(ad, _)) = amort.peek() {
+            if ad <= end && i + 1 != n {
+                return Err(Error::InvalidBond(format!(
+                    "{}: amortization date {} is not a coupon date of the schedule",
+                    bond.id, ad
+                )));
+            }
+        }
+        flows.push(CashFlow {
+            pay_date: cal.adjust(end, bond.bdc),
+            period_start: start,
+            period_end: end,
+            ref_start: ref_s,
+            ref_end: ref_e,
+            notional,
+            coupon,
+            principal,
+        });
+        outstanding -= principal;
+        start = end;
+    }
+    if amort.peek().is_some() {
+        let &&(ad, _) = amort.peek().unwrap();
+        return Err(Error::InvalidBond(format!(
+            "{}: amortization date {} is not a coupon date of the schedule",
+            bond.id, ad
+        )));
+    }
+    Ok(Schedule { flows })
+}
