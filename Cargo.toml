@@ -1,0 +1,34 @@
+[package]
+name = "yubi-bond-engine"
+version = "0.1.0"
+edition = "2021"
+description = "High-precision, high-throughput deterministic bond pricing engine"
+
+[lib]
+name = "bond_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bond-engine"
+path = "src/main.rs"
+
+[dependencies]
+rayon = "1"
+csv = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+criterion = "0.5"
+proptest = "1"
+
+[[bench]]
+name = "pricing"
+harness = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
