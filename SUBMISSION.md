@@ -4,52 +4,51 @@
 **Candidate Name:** Akshat Balariya
 **Institution & Roll Identifier:** VIT Bhopal University | 23BCE11100
 **GitHub Repository Link:** https://github.com/Akshat-Balariya/bond-pricing-engine
-**Target Commit Hash:** 4a7ceb39a482758138b3fdc8281898a6d734bd10
+**Target Commit Hash:** 65705912a842f94ea9701ddc24233343c0993abb
 
 ## 1. Problem Definition
-Price fixed-income instruments deterministically and fast: from a term sheet (coupon, frequency, day count, business-day rule, stubs, amortization) and a settlement date, produce the cash-flow schedule, accrued interest, clean/dirty price, yield to maturity, and risk (duration, convexity, DV01, price-yield elasticity). "Price elasticity of demand" is ambiguous in the brief; I interpret it as price sensitivity to yield, d ln P / d ln(1+y/f).
+Price fixed-income instruments deterministically and fast. From term sheets (coupon, frequency, day count, business-day rule, stubs, amortization), market data (a zero curve) and a settlement date, produce schedules, accrued interest, clean/dirty price, yield, risk, and the **price elasticity of investor demand**: how the notional an issuer can place changes with the offer price, and the yield at which an offering clears.
 
 ## 2. Solution Approach with usecase
-1. User supplies a CSV of bonds (quoted by yield or clean price) and an optional holiday file.
-2. Each row is validated; invalid rows become error rows, never a crash.
-3. A schedule is built backward from maturity, then priced (yield to price) or solved (price to yield), with risk in one pass.
-4. Results are written in input order.
+1. Load bonds (CSV) quoted by yield, clean price or z-spread over a zero curve (`--curve`).
+2. Invalid rows become error rows; the rest are priced in parallel, in input order.
+3. `demand` attaches a demand model, reports elasticities, yield shocks, a finite-difference check, and solves for the clearing yield of an offering.
 
-Trade-offs: `f64` with documented tolerances rather than decimals (speed; quotes are rounded anyway); holidays are data, not code; parallelism across bonds, not within one.
+Trade-offs: `f64` with tested tolerances rather than decimals (speed; QuantLib itself uses doubles); holidays and curves are data; parallelism across bonds. Discounting defaults to QuantLib's convention (verified); the Excel/SIFMA "street" convention remains selectable.
 
 ## 3. User Interface
-CLI only: `bond-engine price --input F.csv [--holidays H] [--threads N]`, and `bond-engine demo` (zero-argument run on bundled data).
+CLI: `price`, `demand`, `calibrate`, `demo`; `make run`, `make run-demand`, or `docker run` (the image runs `demo`: pricing, curve pricing, fitted demand).
 
 ## 4. System Architecture & Technical Approach
-Street formula, per 100 of original face, y compounded at coupon frequency f:
-P_dirty = (100/face) · Σ_k CF_k · (1+y/f)^-(w+k), where w is the fraction of the current period remaining. Accrued uses the period's own day count; clean = dirty − accrued. Price, dP/dy and d²P/dy² come from one pass, giving Macaulay, modified duration, convexity, and DV01 analytically.
+Yield pricing: P = (100/face) Σ CF_k (1+y/f)^-e_k. QuantLib mode takes e_k = f·yearfraction(pay_{k-1}, pay_k) accumulated from settlement, the first flow over the remaining part of its period (30/360 is not additive at month ends); 30/360 coupons use each period's fraction. Price, dP/dy and d²P/dy² come from one pass (duration, convexity, DV01 analytic). Yield: safeguarded Newton (bisection fallback).
 
-Choices: epoch-day dates (Hinnant); discount factors by one `powf` then repeated multiplication (no `powf` in the loop, no allocation); a safeguarded Newton (`rtsafe`: Newton with bisection fallback in a shrinking bracket) for yield; rayon `par_iter` over bonds; Rust for no GC and a pinned `Cargo.lock`.
+Curve: log-linear discount factors, flat extrapolation; z-spread by bisection.
+
+Demand: isoelastic Q = Q0(P/P0)^ε or logistic in yield. With dP/dy from the pricing engine, ε_P = (P/Q)(dQ/dy)/(dP/dy) and semi-elasticity (1/Q)dQ/dy_bp, so each bond's own duration and convexity enter. Clearing yield: bisection on Q(y) = size. Bids calibrate ε by log-log OLS.
 
 ## 5. Invariants, Concurrency & Edge Conditions
-Invariants (property tests, fixed seeds, 2000 cases each): price strictly decreasing and convex in yield; yield(price(y)) = y to 1e-9; clean + accrued = dirty; par on a coupon date (30/360, ICMA); agreement with an independent slow reference pricer to 1e-9; DV01 and convexity match bump-and-reprice; schedule principal sums to face and periods are contiguous; price per 100 is invariant under face scaling; results are bitwise identical across thread counts and runs.
-
-Adversarial cases: settlement around coupon/issue/maturity dates; Feb 29 and month-end rolls; 1100-day holiday runs; yields −50% and +1000%; NaN/inf inputs; 4000 random garbage bonds; 1-day and 50-year bonds. No input panics.
+- **External:** all 500 seeded QuantLib 1.44 bonds (four frequencies, six day counts, stubs, month-ends) match clean, accrued, duration to 1e-6 and convexity to 1e-4 (worst error 5e-11).
+- **Pricing:** price strictly decreasing and convex in yield; yield(price(y)) = y; clean + accrued = dirty; par on coupon dates; DV01/convexity equal bump-and-reprice; schedules sum to face; face-scale invariance; bitwise-identical results across threads and runs.
+- **Curve and demand:** z-spread round trip to 1e-11; price falls as spread rises; isoelastic ε recovered exactly; analytic vs finite-difference elasticity <1e-5; law of demand (dQ/dP < 0); clearing demand equals offering and clearing yield rises with size; calibration recovers ε; invalid models, quotes and bids rejected.
+- **Adversarial:** settlement on coupon/issue/maturity dates, Feb 29, month-ends, ±extreme yields, NaN/inf, 4000 random garbage bonds, 1-day to 50-year bonds. Nothing panics; 138 tests.
 
 ## 6. Empirical Benchmarks & Performance Metrics
-Environment: i9-14900HX (32 threads), Windows 11, rustc 1.100.1, release with fat LTO, AC power; settle 2026-12-09, weekends-only calendar, 100k generated bonds (seeded; details in `BENCHMARKS.md`).
-- 10y semiannual: schedule build 0.24 µs, price evaluation 38 ns, yield solve 264 ns, risk 54 ns.
-- Batch of 100k bonds: ~1.04M bonds/s on 1 thread, ~15M bonds/s on 32 threads (pricing only); whole CLI run ~0.033 s (3.9x faster than before the performance work); 1M bonds in ~0.21 s end to end (5.2x) with peak memory 223 MiB (was 538).
-- Versus naive CPython on the 11% of rows it supports: ~54× (1 thread), ~403× (32 threads), compute only; unvectorized Python overstates a numpy comparison.
-Caveat: laptop, not isolated; 32-thread runs vary by ~4% (coefficient of variation).
+i9-14900HX (32 threads), Windows 11, rustc 1.100.1, fat LTO, AC power; 100k–1M seeded bonds (`BENCHMARKS.md`).
+- QuantLib mode: 0.68M bonds/s on 1 thread, ~9M/s on 32 (pricing only); whole 100k-row run 44 ms; 36�59 MiB peak. `street` mode is ~1.5× faster.
+- Demand analysis, 100k bonds: 41 ms (32 threads).
+- Versus an independent engine (same data): 15–36× faster pricing, 19–90× faster end to end, ~50× less memory (medians of 5–7 alternating runs; ranges in `BENCHMARKS.md`).
+Caveat: laptop, not isolated.
 
 ## 7. Trade-Off Analysis & Scalability Limits
-Bottlenecks at 10× scale: reading and parsing the input now set the pace (the CLI streams parse → price → format in parallel and overlaps the output write; parsing is memory-bound past 8-16 threads; next: a binary/Arrow input or a long-lived service); schedule build still dominates compute (fix: cache schedules for identical terms in scenario/risk ladders); rayon wake-up overhead hurts small batches. Not modelled: record dates, floating-rate and callable bonds.
+QuantLib mode costs an `exp` per flow versus one multiply (1.5×); exact parity was worth it. At 10× scale input parsing dominates (memory-bound past 8–16 threads): use a binary/Arrow input or a service. Schedule building dominates compute (cache identical terms for scenario ladders). Not modelled: floating-rate, callable and step-up bonds; the demand model is a stylised curve, not an order book; the convention is a process-wide setting.
 
 ## 8. AI Assistance Audit Log
-Tools: Claude Code with Claude Sonnet 5.5 (lead and simpler modules) and Claude Opus (audit and fixes), orchestrated as parallel subagents with frozen module signatures.
+Tools: Claude Code (Sonnet 5.5, Opus 5.5), with parallel subagents on frozen module signatures.
 
-Flawed AI output found by testing and review:
-- **Stub discounting:** a 1-day front stub was discounted as a full period, because the remaining fraction used the shortened period length. Found by property tests against an independent reference; fixed to use the regular reference period (the test encoding the wrong assumption was corrected).
-- **Solver:** plain Newton failed to converge on valid steep-curve prices (a 25-year, 49.7% quarterly bond). Replaced by a bracketed hybrid.
-- **Silent zero price:** settlement after a Preceding-adjusted final payment returned 0. Now an error.
-- **Unbounded input:** garbage dates requested billions of coupon periods. Added size limits.
-- **Payment lag:** pending/early-paid coupons were mispriced (clean price jumped). Fixed with ex-coupon accrual.
-- **Month-end rule:** applied whenever maturity was month-end, creating spurious 1-day stubs. Restricted to month-end anchors.
-- **30/360 fraction:** days-to-coupon could be 178 or 179; fixed to E = 360/f, verified against Microsoft's PRICE example (94.63436162).
-- **Data/tests:** benchmark data quoted prices per 1000 face; a test wrongly expected par at issue for ACT/360.
+Flawed AI output caught by tests or reference data:
+- Front stub discounted as a full period (property test vs reference pricer).
+- Plain Newton diverged on steep prices; replaced by a bracketed hybrid.
+- Settlement after a Preceding-adjusted final payment priced 0; garbage dates requested billions of periods.
+- Month-end rule created spurious 1-day stubs.
+- **QuantLib parity:** the first QuantLib mode matched 485/500. Flat `rate/f` 30/360 coupons ignored February; discounting the first flow settle→pay differs from QuantLib's (whole period − accrued) at month ends. Both found by diffing the reference file by day count and fixed (500/500).
+- Benchmark data quoted prices per 1000 face; a test wrongly assumed par at issue for ACT/360.
