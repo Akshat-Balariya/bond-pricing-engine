@@ -3,18 +3,32 @@
 //! coupon frequency (street convention; for `AtMaturity` use annual compounding, discount
 //! factor (1+y)^-t with t = year fraction settle->pay under the bond's day count, ACT/ACT ICMA
 //! falls back to ACT/ACT ISDA for t).
-//! Standard bond-market formula: for each future flow k, t_k measured in coupon periods from
-//! settle (first period fractional: w = accrual fraction remaining, using periods not years),
-//! DF_k = (1 + y/f)^-(w + k - 1). Flows with pay_date <= settle are excluded.
+//! Standard bond-market formula: DF_k = (1 + y/f)^-e_k, where e_k is the time in REGULAR coupon
+//! periods from settle to the flow's UNADJUSTED period end, measured on the quasi-coupon grid:
+//! * within one quasi-period [qs, qe] the fraction of [a, b] is days(a,b)/days(qs,qe) for ACT
+//!   conventions and (pos(b)-pos(a))/(360/f) with pos(x) = min(d30(qs,x), 360/f) for 30/360
+//!   (Excel/SIFMA: E = 360/f, DSC = E - A, so w = 1 exactly on a coupon date);
+//! * a long first period sums its quasi-periods; an irregular (off-grid `first_coupon`) second
+//!   period contributes its own fraction tau < 1 instead of a full period.
+//! So e = w for the flow whose accrual period contains settle, then e += tau_k per later period
+//! (tau = 1 for regular periods). Flows with pay_date <= settle are excluded (cash entitlement).
+//! Payment-lag states (business-day adjusted pay dates):
+//! * pending: period_end <= settle < pay_date -> the coupon is owed to the buyer and due now:
+//!   discounted with exponent 0; later flows use the fraction remaining of the period that
+//!   actually contains settle (NOT a full period). Accrued includes the full pending coupon.
+//! * paid early (Preceding/ModifiedFollowing): pay_date <= settle < period_end -> the seller has
+//!   received a coupon that covers days after settle: accrued is NEGATIVE (ICMA ex-coupon
+//!   convention: -(coupon not yet earned)). Both choices keep the clean price continuous.
 //! Dirty = PV of flows. Accrued = coupon accrued from the current period start to settle on the
-//! outstanding notional using the bond's day count (ICMA uses ref period). Clean = dirty - accrued.
+//! outstanding notional using the bond's day count (ICMA: exact sum over quasi-periods for long
+//! stubs). Clean = dirty - accrued. Yields with 1 + y/f <= 0 give NaN.
 //! Yield solve: Newton with analytic derivative, safeguarded by bisection/Brent bracket;
 //! tolerance 1e-12 on yield, max 100 iterations; Err(NoConvergence) if price unattainable.
 
 use crate::date::Date;
 use crate::daycount::{day_count, year_fraction, year_fraction_icma, DayCount};
 use crate::error::{Error, Result};
-use crate::schedule::{Bond, CashFlow, Schedule};
+use crate::schedule::{quasi_date, Bond, CashFlow, Schedule};
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Risk {
@@ -27,14 +41,19 @@ pub struct Risk {
 }
 
 /// Pre-computed, allocation-free pricing context for one (bond, schedule, settle).
-/// Exponent of future flow k (k = 0 first) is `w + k` periods (periodic bonds) or the
-/// ACT year fraction settle->pay (AtMaturity bonds).
+/// Periodic bonds: flows `first..disc` are pending (exponent 0); flow `disc` has exponent `w`,
+/// flow `disc+1` has `w + tau`, every later flow one more period. AtMaturity bonds use the
+/// year fraction settle->pay.
 #[derive(Copy, Clone)]
 struct Ctx {
     /// Index of the first future flow (pay_date > settle).
     first: usize,
-    /// Remaining fraction of the current period (in periods).
+    /// Index of the first discounted (non-pending) flow; `first <= disc <= n`.
+    disc: usize,
+    /// Exponent (in periods) of flow `disc`.
     w: f64,
+    /// Exponent increment from flow `disc` to `disc + 1` (1.0 unless that period is irregular).
+    tau: f64,
     /// Compounding frequency (1.0 for AtMaturity annual compounding).
     f: f64,
     zero: bool,
@@ -49,45 +68,122 @@ fn is_30_360(dc: DayCount) -> bool {
     matches!(dc, DayCount::Thirty360US | DayCount::Thirty360E)
 }
 
+/// Fraction of quasi-coupon period [qs, qe] covered by [a, b] (clamped into it), in periods.
+/// ACT conventions: actual days / actual quasi-period days. 30/360: nominal quasi-period length
+/// E = 360/f and positions A = min(d30(qs, x), E) (Excel/SIFMA DSC = E - A), so a full quasi
+/// period is exactly 1 and the remaining fraction on a coupon date is exactly 1.
 #[inline]
-fn dc_days(dc: DayCount, a: Date, b: Date) -> f64 {
+fn seg(dc: DayCount, py: u32, qs: Date, qe: Date, a: Date, b: Date) -> f64 {
+    let a = if a < qs { qs } else { a };
+    let b = if b > qe { qe } else { b };
+    if b <= a {
+        return 0.0;
+    }
     if is_30_360(dc) {
-        day_count(dc, a, b) as f64
+        let e = 360.0 / f64::from(py);
+        let pos = |x: Date| if x >= qe { e } else { (day_count(dc, qs, x) as f64).clamp(0.0, e) };
+        (pos(b) - pos(a)) / e
     } else {
-        a.days_until(b) as f64
+        let den = qs.days_until(qe) as f64;
+        if den > 0.0 {
+            a.days_until(b) as f64 / den
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Time in regular periods covered by [a, b] (a <= b <= period_end) within accrual period `i`,
+/// summed over its quasi-coupon periods. O(1) unless [a, b] reaches before the period's first
+/// quasi-period (long first stub, or settle before issue) where the quasi grid is walked back.
+fn periods_between(bond: &Bond, flows: &[CashFlow], i: usize, a: Date, b: Date) -> f64 {
+    let c = &flows[i];
+    let py = bond.freq.per_year();
+    if b <= a {
+        return 0.0;
+    }
+    if c.ref_end == c.period_end && a >= c.ref_start {
+        return seg(bond.day_count, py, c.ref_start, c.ref_end, a, b);
+    }
+    let n = flows.len();
+    let mut t = 0.0;
+    let mut qe = c.period_end;
+    // Bounded walk (validated bonds have < 12 * 1000 periods; settle may precede issue a bit).
+    for j in 1..200_000 {
+        let qs = quasi_date(bond, n, i, c.period_end, j);
+        if qe <= a {
+            break;
+        }
+        if qs < b {
+            t += seg(bond.day_count, py, qs, qe, a, b);
+        }
+        if qs <= a || qs >= qe {
+            break;
+        }
+        qe = qs;
+    }
+    t
+}
+
+/// Length of accrual period `i` in regular periods (1.0 for regular periods).
+#[inline]
+fn period_len(bond: &Bond, flows: &[CashFlow], i: usize) -> f64 {
+    let c = &flows[i];
+    if c.ref_start == c.period_start && c.ref_end == c.period_end {
+        1.0
+    } else {
+        periods_between(bond, flows, i, c.period_start, c.period_end)
     }
 }
 
 #[inline]
 fn make_ctx(bond: &Bond, sched: &Schedule, settle: Date) -> Option<Ctx> {
     let flows = &sched.flows;
+    let n = flows.len();
     let first = flows.partition_point(|c| c.pay_date <= settle);
-    if first >= flows.len() {
+    if first >= n {
         return None;
     }
     let py = bond.freq.per_year();
-    let zero = py == 0;
-    let f = if zero { 1.0 } else { py as f64 };
-    let w = if zero {
-        0.0
+    let scale = 100.0 / bond.face;
+    if py == 0 {
+        return Some(Ctx {
+            first,
+            disc: first,
+            w: 0.0,
+            tau: 1.0,
+            f: 1.0,
+            zero: true,
+            scale,
+            dc: bond.day_count,
+            settle,
+        });
+    }
+    // Accrual period containing settle (n if settle >= maturity while the final pay date,
+    // rolled forward, is still pending).
+    let p = if flows[first].period_end > settle && (first == 0 || flows[first - 1].period_end <= settle) {
+        first // common case: no payment lag around settle
     } else {
-        let c = &flows[first];
-        if settle >= c.period_end {
-            0.0
+        flows.partition_point(|c| c.period_end <= settle)
+    };
+    let (disc, w) = if p >= n {
+        (n, 0.0)
+    } else {
+        let c = &flows[p];
+        let base = periods_between(bond, flows, p, settle, c.period_end);
+        if p >= first {
+            (p, base)
         } else {
-            // Denominator is the REGULAR (reference/quasi) period, not the stub itself: a short
-            // first stub must discount over a fraction (<1) of a regular period, otherwise a
-            // 1-day stub would be treated as a full coupon period away. Equal to the period for
-            // regular periods. For a long first stub the numerator may exceed the denominator.
-            let denom = dc_days(bond.day_count, c.ref_start, c.ref_end);
-            if denom > 0.0 {
-                dc_days(bond.day_count, settle, c.period_end) / denom
-            } else {
-                1.0
+            // Flows p..first-1 were paid early (pay_date <= settle < period_end).
+            let mut e = base;
+            for j in p + 1..=first {
+                e += period_len(bond, flows, j);
             }
+            (first, e)
         }
     };
-    Some(Ctx { first, w, f, zero, scale: 100.0 / bond.face, dc: bond.day_count, settle })
+    let tau = if disc + 1 < n { period_len(bond, flows, disc + 1) } else { 1.0 };
+    Some(Ctx { first, disc, w, tau, f: py as f64, zero: false, scale, dc: bond.day_count, settle })
 }
 
 #[inline]
@@ -100,6 +196,9 @@ fn zero_t(ctx: &Ctx, c: &CashFlow) -> f64 {
 #[inline]
 fn price_core(ctx: &Ctx, flows: &[CashFlow], y: f64) -> f64 {
     let a = 1.0 + y / ctx.f;
+    if !(a > 0.0) {
+        return f64::NAN;
+    }
     let mut s0 = 0.0;
     if ctx.zero {
         let la = a.ln();
@@ -108,11 +207,18 @@ fn price_core(ctx: &Ctx, flows: &[CashFlow], y: f64) -> f64 {
             s0 += (c.coupon + c.principal) * (-t * la).exp();
         }
     } else {
-        let v = 1.0 / a;
-        let mut df = v.powf(ctx.w);
-        for c in &flows[ctx.first..] {
-            s0 += (c.coupon + c.principal) * df;
-            df *= v;
+        for c in &flows[ctx.first..ctx.disc] {
+            s0 += c.coupon + c.principal;
+        }
+        if let Some((c0, rest)) = flows[ctx.disc..].split_first() {
+            let v = 1.0 / a;
+            let mut df = v.powf(ctx.w);
+            s0 += (c0.coupon + c0.principal) * df;
+            df *= if ctx.tau == 1.0 { v } else { v.powf(ctx.tau) };
+            for c in rest {
+                s0 += (c.coupon + c.principal) * df;
+                df *= v;
+            }
         }
     }
     s0 * ctx.scale
@@ -122,6 +228,9 @@ fn price_core(ctx: &Ctx, flows: &[CashFlow], y: f64) -> f64 {
 #[inline]
 fn derivs_core(ctx: &Ctx, flows: &[CashFlow], y: f64) -> (f64, f64, f64, f64) {
     let a = 1.0 + y / ctx.f;
+    if !(a > 0.0) {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
     let v = 1.0 / a;
     let (mut s0, mut s1, mut s2) = (0.0, 0.0, 0.0);
     if ctx.zero {
@@ -134,15 +243,26 @@ fn derivs_core(ctx: &Ctx, flows: &[CashFlow], y: f64) -> (f64, f64, f64, f64) {
             s2 += e * (e + 1.0) * pv;
         }
     } else {
-        let mut df = v.powf(ctx.w);
-        let mut e = ctx.w;
-        for c in &flows[ctx.first..] {
-            let pv = (c.coupon + c.principal) * df;
+        for c in &flows[ctx.first..ctx.disc] {
+            s0 += c.coupon + c.principal; // exponent 0: no yield sensitivity
+        }
+        if let Some((c0, rest)) = flows[ctx.disc..].split_first() {
+            let mut df = v.powf(ctx.w);
+            let mut e = ctx.w;
+            let pv = (c0.coupon + c0.principal) * df;
             s0 += pv;
             s1 += e * pv;
             s2 += e * (e + 1.0) * pv;
-            df *= v;
-            e += 1.0;
+            df *= if ctx.tau == 1.0 { v } else { v.powf(ctx.tau) };
+            e += ctx.tau;
+            for c in rest {
+                let pv = (c.coupon + c.principal) * df;
+                s0 += pv;
+                s1 += e * pv;
+                s2 += e * (e + 1.0) * pv;
+                df *= v;
+                e += 1.0;
+            }
         }
     }
     let k = ctx.scale;
@@ -154,7 +274,33 @@ fn derivs_core(ctx: &Ctx, flows: &[CashFlow], y: f64) -> (f64, f64, f64, f64) {
     )
 }
 
+/// Coupon accrued in period `i` from its start to `to` (period_start <= to <= period_end),
+/// absolute currency units on the period's outstanding notional.
+#[inline]
+fn accrued_in_period(bond: &Bond, flows: &[CashFlow], i: usize, to: Date) -> f64 {
+    let c = &flows[i];
+    if to <= c.period_start {
+        return 0.0;
+    }
+    let s = if to > c.period_end { c.period_end } else { to };
+    let py = bond.freq.per_year();
+    let yf = if bond.day_count == DayCount::ActActICMA {
+        if c.ref_end == c.period_end {
+            year_fraction_icma(c.period_start, s, c.ref_start, c.ref_end, py)
+        } else {
+            // Long first stub: exact sum over its quasi-coupon periods.
+            periods_between(bond, flows, i, c.period_start, s) / f64::from(py)
+        }
+    } else {
+        year_fraction(bond.day_count, c.period_start, s)
+    };
+    bond.coupon_rate * c.notional * yf
+}
+
 /// Accrued interest per 100 face at `settle` (0 on a coupon date / for zero-coupon bonds).
+/// = coupon earned but not yet paid to the holder: the full coupon of any pending period
+/// (period ended, payment still due) plus accrual in the current period; NEGATIVE when the
+/// current period's coupon was already paid early (ex-coupon convention).
 #[inline]
 pub fn accrued_interest(bond: &Bond, sched: &Schedule, settle: Date) -> f64 {
     let py = bond.freq.per_year();
@@ -162,21 +308,33 @@ pub fn accrued_interest(bond: &Bond, sched: &Schedule, settle: Date) -> f64 {
         return 0.0;
     }
     let flows = &sched.flows;
+    let n = flows.len();
     let first = flows.partition_point(|c| c.pay_date <= settle);
-    if first >= flows.len() {
+    if first >= n {
         return 0.0;
     }
     let c = &flows[first];
-    if settle <= c.period_start {
-        return 0.0;
+    if c.period_end > settle && (first == 0 || flows[first - 1].period_end <= settle) {
+        // Common case: settle inside the accrual period of the next payment.
+        return accrued_in_period(bond, flows, first, settle) * 100.0 / bond.face;
     }
-    let s = if settle > c.period_end { c.period_end } else { settle };
-    let yf = if bond.day_count == DayCount::ActActICMA {
-        year_fraction_icma(c.period_start, s, c.ref_start, c.ref_end, py)
-    } else {
-        year_fraction(bond.day_count, c.period_start, s)
-    };
-    bond.coupon_rate * c.notional * yf * 100.0 / bond.face
+    let p = flows.partition_point(|c| c.period_end <= settle);
+    let mut acc = 0.0;
+    for c in &flows[first..p.min(n).max(first)] {
+        acc += c.coupon; // pending: fully earned, still owed to the buyer
+    }
+    if p < n {
+        let a = accrued_in_period(bond, flows, p, settle);
+        if p >= first {
+            acc += a;
+        } else {
+            acc -= flows[p].coupon - a; // paid early: unearned part belongs to the buyer
+            for c in &flows[p + 1..first] {
+                acc -= c.coupon;
+            }
+        }
+    }
+    acc * 100.0 / bond.face
 }
 
 #[inline]
@@ -222,7 +380,9 @@ pub fn yield_from_clean_price(bond: &Bond, sched: &Schedule, settle: Date, clean
             converged = true;
             break;
         }
-        if fv > 0.0 {
+        // Price is decreasing in yield. A non-finite price only occurs at extremely low yields
+        // (overflow, possibly inf*0 = NaN for zero-amount flows): treat it as "too high".
+        if fv > 0.0 || fv.is_nan() {
             lo = y;
         } else {
             hi = y;

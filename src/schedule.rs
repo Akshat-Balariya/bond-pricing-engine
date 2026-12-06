@@ -1,7 +1,8 @@
 //! CONTRACT (frozen signatures; owner: agent "schedule").
 //! Bond definition + cash-flow schedule generation.
 //! Rules: coupon dates are generated BACKWARD from maturity (end-of-month rule applies if maturity
-//! is month-end), step = 12/freq months. If the first period is shorter than regular, it is a short
+//! is month-end and the issue/first-coupon anchor does not sit on a fixed-day grid, see
+//! `eom_rule`), step = 12/freq months. If the first period is shorter than regular, it is a short
 //! front stub (coupon pro-rated by day-count fraction). `first_coupon`, if given, overrides the
 //! first coupon date (long/short front stub). Pay dates are business-day adjusted via the calendar
 //! and `bdc`; accrual periods stay UNADJUSTED. Zero-coupon: single flow at maturity.
@@ -163,8 +164,63 @@ pub struct Schedule {
     pub flows: Vec<CashFlow>,
 }
 
-/// Regular grid date `k` periods before maturity (k = 0 is maturity). Month-end maturities
-/// snap every grid date to the end of its month; otherwise dates clamp to the month length.
+/// End-of-month rule decision (see `build_schedule` docs).
+///
+/// The rule only matters when maturity is the last day of a month with fewer than 31 days
+/// (Feb 28/29, Apr/Jun/Sep/Nov 30): for day-31 maturities, month clamping already yields month
+/// ends. It is applied iff maturity is a month end AND the schedule anchor (`first_coupon`, else
+/// `issue_date`) does not contradict it:
+/// * anchor is a month end                          -> EOM (e.g. 2024-08-31 -> 2027-02-28)
+/// * anchor lies on the fixed-day grid `maturity - k*step months` but is not a month end
+///                                                  -> NO EOM (e.g. 28th-of-month bonds issued
+///   2024-02-28 maturing 2034-02-28, or Oct 30 / Apr 30 bonds): avoids spurious 1-day stubs
+/// * anchor on neither grid (a genuine front stub)  -> EOM (market default for month-end
+///   maturities, ICMA/ISDA/Bloomberg EOM convention).
+pub(crate) fn eom_rule(bond: &Bond) -> bool {
+    let mat = bond.maturity;
+    let py = bond.freq.per_year();
+    if py == 0 || !mat.is_end_of_month() {
+        return false;
+    }
+    let anchor = bond.first_coupon.unwrap_or(bond.issue_date);
+    if anchor.is_end_of_month() {
+        return true;
+    }
+    let step = (12 / py) as i64;
+    let (ay, am, _) = anchor.ymd();
+    let (my, mm, _) = mat.ymd();
+    let months = (i64::from(my) * 12 + i64::from(mm)) - (i64::from(ay) * 12 + i64::from(am));
+    let on_fixed_grid = months >= 0 && months % step == 0 && mat.add_months(-(months as i32)) == anchor;
+    !on_fixed_grid
+}
+
+/// Quasi-coupon date `j` regular periods before the end of accrual period `i` of an `n`-period
+/// schedule (`j = 0` returns `period_end`). Identical construction to `build_schedule`: periods
+/// ending on the maturity grid use the grid; an off-grid `first_coupon` walks back from itself.
+pub(crate) fn quasi_date(bond: &Bond, n: usize, i: usize, period_end: Date, j: i32) -> Date {
+    let step = (12 / bond.freq.per_year().max(1)) as i32;
+    let eom = eom_rule(bond);
+    let k = (n - 1 - i) as i32;
+    if i > 0 || grid(bond.maturity, eom, step, k) == period_end {
+        grid(bond.maturity, eom, step, k + j)
+    } else {
+        off_grid_back(period_end, step, j)
+    }
+}
+
+#[inline]
+fn off_grid_back(end: Date, step: i32, j: i32) -> Date {
+    let d = end.add_months(-(j * step));
+    if end.is_end_of_month() {
+        let (y, m, _) = d.ymd();
+        Date::from_ymd(y, m, days_in_month(y, m)).unwrap_or(d)
+    } else {
+        d
+    }
+}
+
+/// Regular grid date `k` periods before maturity (k = 0 is maturity). Under the end-of-month
+/// rule every grid date snaps to the end of its month; otherwise dates clamp to the month length.
 #[inline]
 fn grid(mat: Date, eom: bool, step: i32, k: i32) -> Date {
     let d = mat.add_months(-(k * step));
@@ -179,8 +235,8 @@ fn grid(mat: Date, eom: bool, step: i32, k: i32) -> Date {
 /// Builds the cash-flow schedule.
 ///
 /// Rules and choices:
-/// * Dates run backward from maturity (`step = 12/freq` months, end-of-month rule if maturity is
-///   a month end). With no `first_coupon` the first period is the short stub `[issue, first grid
+/// * Dates run backward from maturity (`step = 12/freq` months, end-of-month rule per
+///   `eom_rule`: month-end maturity, unless the anchor is a non-month-end fixed-day grid date). With no `first_coupon` the first period is the short stub `[issue, first grid
 ///   date after issue]`. With `first_coupon = fc`, grid dates `<= fc` are dropped and `fc` is the
 ///   first coupon date (long stub if grid dates were dropped, otherwise short/irregular).
 /// * Accrual fraction: ACT/ACT ICMA and 30/360 (US and E) use quasi-periods walked back from the
@@ -213,7 +269,7 @@ pub fn build_schedule(bond: &Bond, cal: &Calendar) -> Result<Schedule> {
 
     let fpy = bond.freq.per_year();
     let step = (12 / fpy) as i32;
-    let eom = mat.is_end_of_month();
+    let eom = eom_rule(bond);
     let g = |k: i32| grid(mat, eom, step, k);
 
     // Period end dates, built descending then reversed.
@@ -243,27 +299,15 @@ pub fn build_schedule(bond: &Bond, cal: &Calendar) -> Result<Schedule> {
 
     for (i, &end) in ends.iter().enumerate() {
         // Quasi-period back-grid anchored at the period end.
-        let on_grid = if i == 0 && bond.first_coupon.is_some() {
-            let mut kk = 0;
-            while g(kk) > end {
-                kk += 1;
-            }
-            if g(kk) == end { Some(kk) } else { None }
-        } else {
-            Some((n - 1 - i) as i32)
-        };
+        // Same rule as `quasi_date` (kept in sync so pricing walks identical quasi-periods):
+        // every period end is grid point n-1-i, except an off-grid `first_coupon`.
+        let kk = (n - 1 - i) as i32;
+        let on_grid = i > 0 || g(kk) == end;
         let back = |j: i32| -> Date {
-            match on_grid {
-                Some(kk) => g(kk + j),
-                None => {
-                    let d = end.add_months(-(j * step));
-                    if end.is_end_of_month() {
-                        let (y, m, _) = d.ymd();
-                        Date::from_ymd(y, m, days_in_month(y, m)).unwrap_or(d)
-                    } else {
-                        d
-                    }
-                }
+            if on_grid {
+                g(kk + j)
+            } else {
+                off_grid_back(end, step, j)
             }
         };
 
