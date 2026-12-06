@@ -798,11 +798,12 @@ fn reference_price_one(req: &PricingRequest, cal: &Calendar) -> Result<[f64; 9],
     let (clean, ytm) = match req.input {
         QuoteInput::Yield(y) => (clean_price_from_yield(b, &sched, s, y), y),
         QuoteInput::CleanPrice(p) => (p, yield_from_clean_price(b, &sched, s, p).map_err(|e| e.to_string())?),
+        QuoteInput::ZSpread(_) => return Err("z_spread quotes need a curve".into()),
     };
     let accrued = accrued_interest(b, &sched, s);
     let dirty = match req.input {
         QuoteInput::Yield(_) => dirty_price_from_yield(b, &sched, s, ytm),
-        QuoteInput::CleanPrice(_) => clean + accrued,
+        QuoteInput::CleanPrice(_) | QuoteInput::ZSpread(_) => clean + accrued,
     };
     let r = risk(b, &sched, s, ytm);
     let el = price_yield_elasticity(b, &sched, s, ytm);

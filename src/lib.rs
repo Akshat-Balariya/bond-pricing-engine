@@ -6,12 +6,16 @@
 //! - `daycount` : day-count conventions
 //! - `calendar` : business-day calendars and adjustment conventions
 //! - `schedule` : bond definition and cash-flow schedule generation
+//! - `curve`    : zero-curve market data and z-spread pricing
+//! - `demand`    : investor-demand models, price/yield elasticity, clearing price
 //! - `pricing`  : price/yield/accrued/risk analytics
 //! - `batch`    : parallel batch pricing API
 //! - `io`       : CSV/JSON input and output
 
 pub mod batch;
 pub mod calendar;
+pub mod curve;
+pub mod demand;
 pub mod date;
 pub mod daycount;
 pub mod error;

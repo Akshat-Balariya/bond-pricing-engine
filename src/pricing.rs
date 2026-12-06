@@ -25,10 +25,33 @@
 //! Yield solve: Newton with analytic derivative, safeguarded by bisection/Brent bracket;
 //! tolerance 1e-12 on yield, max 100 iterations; Err(NoConvergence) if price unattainable.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use crate::date::Date;
 use crate::daycount::{day_count, year_fraction, year_fraction_icma, DayCount};
 use crate::error::{Error, Result};
 use crate::schedule::{quasi_date, Bond, CashFlow, Grid, Schedule};
+
+/// How yields discount cash flows.
+/// * `Street` (default): exponents count regular coupon periods (Excel / SIFMA / Bloomberg YAS style).
+/// * `QuantLib`: exponent = frequency * day-count year fraction, as `ql.InterestRate(y, dc, Compounded, f)`
+///   does (ACT/ACT ICMA is identical in both conventions and is not changed).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum YieldConvention {
+    Street,
+    QuantLib,
+}
+
+static YIELD_CONVENTION: AtomicU8 = AtomicU8::new(0);
+
+/// Process-wide setting, normally set once at start-up (the CLI flag `--yield-convention`).
+pub fn set_yield_convention(c: YieldConvention) {
+    YIELD_CONVENTION.store(c as u8, Ordering::Relaxed);
+}
+
+pub fn yield_convention() -> YieldConvention {
+    if YIELD_CONVENTION.load(Ordering::Relaxed) == 1 { YieldConvention::QuantLib } else { YieldConvention::Street }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Risk {
@@ -44,7 +67,7 @@ pub struct Risk {
 /// Periodic bonds: flows `first..disc` are pending (exponent 0); flow `disc` has exponent `w`,
 /// flow `disc+1` has `w + tau`, every later flow one more period. AtMaturity bonds use the
 /// year fraction settle->pay.
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 struct Ctx {
     /// Index of the first future flow (pay_date > settle).
     first: usize,
@@ -61,6 +84,9 @@ struct Ctx {
     scale: f64,
     dc: DayCount,
     settle: Date,
+    /// QuantLib convention only: exponent (in compounding periods) of flow `first + j`, i.e.
+    /// `f * yearfraction(dc, prev_pay, pay)` accumulated from settlement. Empty = street convention.
+    ex: Vec<f64>,
 }
 
 #[inline]
@@ -158,6 +184,7 @@ fn make_ctx(bond: &Bond, flows: &[CashFlow], off: usize, settle: Date) -> Option
             scale,
             dc: bond.day_count,
             settle,
+            ex: Vec::new(),
         });
     }
     // Accrual period containing settle (n if settle >= maturity while the final pay date,
@@ -184,13 +211,45 @@ fn make_ctx(bond: &Bond, flows: &[CashFlow], off: usize, settle: Date) -> Option
         }
     };
     let tau = if disc + 1 < n { period_len(bond, flows, off, disc + 1) } else { 1.0 };
-    Some(Ctx { first, disc, w, tau, f: py as f64, zero: false, scale, dc: bond.day_count, settle })
+    let mut ctx = Ctx { first, disc, w, tau, f: py as f64, zero: false, scale, dc: bond.day_count, settle, ex: Vec::new() };
+    if yield_convention() == YieldConvention::QuantLib && bond.day_count != DayCount::ActActICMA {
+        // QuantLib `InterestRate::compounded` discounting: each flow is discounted over
+        // yearfraction(dc, previous pay date, pay date) (the first from settlement) at (1+y/f)^-(f*t).
+        let mut e = 0.0;
+        let mut prev = settle;
+        let mut is_first = true;
+        ctx.ex = flows[first..]
+            .iter()
+            .map(|c| {
+                if is_first && settle > c.period_start {
+                    // Remaining part of the current period = whole period minus the accrued part
+                    // (differs from settle->pay only for non-additive 30/360 month-end dates).
+                    let whole = year_fraction(bond.day_count, c.period_start, c.pay_date);
+                    let part = year_fraction(bond.day_count, c.period_start, settle);
+                    e += ctx.f * (whole - part);
+                } else {
+                    e += ctx.f * year_fraction(bond.day_count, prev, c.pay_date);
+                }
+                is_first = false;
+                prev = c.pay_date;
+                e
+            })
+            .collect();
+        ctx.disc = first;
+    }
+    Some(ctx)
 }
 
 #[inline]
 fn zero_t(ctx: &Ctx, c: &CashFlow) -> f64 {
     let dc = if ctx.dc == DayCount::ActActICMA { DayCount::ActActISDA } else { ctx.dc };
     year_fraction(dc, ctx.settle, c.pay_date)
+}
+
+/// Discount exponent of flow `first + j`: periods (QuantLib) or years (zero-coupon, annual compounding).
+#[inline]
+fn flow_exp(ctx: &Ctx, j: usize, c: &CashFlow) -> f64 {
+    if ctx.zero { zero_t(ctx, c) } else { ctx.ex[j] }
 }
 
 /// Price only (per 100 face, unscaled sum multiplied by scale).
@@ -201,10 +260,10 @@ fn price_core(ctx: &Ctx, flows: &[CashFlow], y: f64) -> f64 {
         return f64::NAN;
     }
     let mut s0 = 0.0;
-    if ctx.zero {
+    if ctx.zero || !ctx.ex.is_empty() {
         let la = a.ln();
-        for c in &flows[ctx.first..] {
-            let t = zero_t(ctx, c);
+        for (j, c) in flows[ctx.first..].iter().enumerate() {
+            let t = flow_exp(ctx, j, c);
             s0 += (c.coupon + c.principal) * (-t * la).exp();
         }
     } else {
@@ -234,10 +293,10 @@ fn derivs_core(ctx: &Ctx, flows: &[CashFlow], y: f64) -> (f64, f64, f64, f64) {
     }
     let v = 1.0 / a;
     let (mut s0, mut s1, mut s2) = (0.0, 0.0, 0.0);
-    if ctx.zero {
+    if ctx.zero || !ctx.ex.is_empty() {
         let la = a.ln();
-        for c in &flows[ctx.first..] {
-            let e = zero_t(ctx, c);
+        for (j, c) in flows[ctx.first..].iter().enumerate() {
+            let e = flow_exp(ctx, j, c);
             let pv = (c.coupon + c.principal) * (-e * la).exp();
             s0 += pv;
             s1 += e * pv;
@@ -307,7 +366,7 @@ pub fn accrued_interest(bond: &Bond, sched: &Schedule, settle: Date) -> f64 {
     accrued_core(bond, &sched.flows, 0, settle)
 }
 
-fn accrued_core(bond: &Bond, flows: &[CashFlow], off: usize, settle: Date) -> f64 {
+pub(crate) fn accrued_core(bond: &Bond, flows: &[CashFlow], off: usize, settle: Date) -> f64 {
     let py = bond.freq.per_year();
     if py == 0 {
         return 0.0;
@@ -376,10 +435,10 @@ fn price_d1_core(ctx: &Ctx, flows: &[CashFlow], y: f64) -> (f64, f64) {
     }
     let v = 1.0 / a;
     let (mut s0, mut s1) = (0.0, 0.0);
-    if ctx.zero {
+    if ctx.zero || !ctx.ex.is_empty() {
         let la = a.ln();
-        for c in &flows[ctx.first..] {
-            let e = zero_t(ctx, c);
+        for (j, c) in flows[ctx.first..].iter().enumerate() {
+            let e = flow_exp(ctx, j, c);
             let pv = (c.coupon + c.principal) * (-e * la).exp();
             s0 += pv;
             s1 += e * pv;
@@ -505,7 +564,7 @@ pub fn price_yield_elasticity(bond: &Bond, sched: &Schedule, settle: Date, ytm: 
 /// Bitwise identical to calling `clean_price_from_yield` / `yield_from_clean_price`,
 /// `accrued_interest`, `dirty_price_from_yield`, `risk` and `price_yield_elasticity` separately.
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct Analytics {
+pub struct Analytics {
     pub clean: f64,
     pub dirty: f64,
     pub accrued: f64,
@@ -516,13 +575,13 @@ pub(crate) struct Analytics {
 
 /// Quote for `analytics`.
 #[derive(Copy, Clone, Debug)]
-pub(crate) enum Quote {
+pub enum Quote {
     Yield(f64),
     CleanPrice(f64),
 }
 
 /// See `Analytics`. `flows` may omit `off` fully settled leading flows of the full schedule.
-pub(crate) fn analytics(bond: &Bond, flows: &[CashFlow], off: usize, settle: Date, q: Quote) -> Result<Analytics> {
+pub fn analytics(bond: &Bond, flows: &[CashFlow], off: usize, settle: Date, q: Quote) -> Result<Analytics> {
     let ctx = make_ctx(bond, flows, off, settle);
     let accrued = accrued_core(bond, flows, off, settle);
     let (ytm, dirty_q) = match q {
@@ -548,4 +607,11 @@ pub(crate) fn analytics(bond: &Bond, flows: &[CashFlow], off: usize, settle: Dat
         _ => (p - accrued, p),
     };
     Ok(Analytics { clean, dirty, accrued, ytm, risk, elasticity: -risk.modified * ytm })
+}
+
+/// (clean, accrued, modified duration, convexity) for a yield quote; used by the QuantLib parity test.
+#[doc(hidden)]
+pub fn analytics_for_test(bond: &Bond, sched: &Schedule, settle: Date, ytm: f64) -> (f64, f64, f64, f64) {
+    let a = analytics(bond, &sched.flows, 0, settle, Quote::Yield(ytm)).expect("analytics");
+    (a.clean, a.accrued, a.risk.modified, a.risk.convexity)
 }

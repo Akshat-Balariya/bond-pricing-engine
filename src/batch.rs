@@ -3,6 +3,7 @@
 //! Output order == input order (deterministic). Uses rayon `par_iter` for batches.
 
 use crate::calendar::Calendar;
+use crate::curve::{self, Curve};
 use crate::date::Date;
 use crate::pricing::{self, Quote};
 use crate::schedule::{build_validated, Bond};
@@ -13,6 +14,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 pub enum QuoteInput {
     Yield(f64),
     CleanPrice(f64),
+    /// Spread (decimal) over the zero curve given with `--curve`; needs a curve.
+    ZSpread(f64),
 }
 
 #[derive(Clone, Debug)]
@@ -42,7 +45,7 @@ fn fail(id: String, msg: String) -> PricingResult {
 }
 
 /// Prices one request; the result's `id` is left empty for the caller to fill.
-fn price_one_inner(req: &PricingRequest, cal: &Calendar) -> Result<PricingResult, String> {
+fn price_one_inner(req: &PricingRequest, cal: &Calendar, curve: Option<&Curve>) -> Result<PricingResult, String> {
     let b = &req.bond;
     b.validate().map_err(|e| e.to_string())?;
     if i64::from(req.settle.0).abs() > 100_000_000 || i64::from(b.issue_date.0) - i64::from(req.settle.0) > 400_000 {
@@ -72,6 +75,19 @@ fn price_one_inner(req: &PricingRequest, cal: &Calendar) -> Result<PricingResult
             }
             Quote::CleanPrice(p)
         }
+        QuoteInput::ZSpread(z) => {
+            let c = curve.ok_or_else(|| "z_spread quote needs a zero curve (--curve)".to_string())?;
+            if !z.is_finite() || z.abs() > 5.0 {
+                return Err(format!("invalid z-spread {z}"));
+            }
+            let dirty = curve::dirty_from_zspread(b, &sched.flows, s, c, z);
+            let accrued = pricing::accrued_core(b, &sched.flows, off, s);
+            let clean = dirty - accrued;
+            if !(clean > 0.0) {
+                return Err(format!("curve price {clean} is not positive"));
+            }
+            Quote::CleanPrice(clean)
+        }
     };
     let a = pricing::analytics(b, &sched.flows, off, s, q).map_err(|e| e.to_string())?;
     let r = a.risk;
@@ -95,8 +111,8 @@ fn price_one_inner(req: &PricingRequest, cal: &Calendar) -> Result<PricingResult
 }
 
 /// Never panics: panics inside pricing are caught and reported as errors.
-fn price_with_id(req: &PricingRequest, cal: &Calendar, id: String) -> PricingResult {
-    match catch_unwind(AssertUnwindSafe(|| price_one_inner(req, cal))) {
+fn price_with_id(req: &PricingRequest, cal: &Calendar, curve: Option<&Curve>, id: String) -> PricingResult {
+    match catch_unwind(AssertUnwindSafe(|| price_one_inner(req, cal, curve))) {
         Ok(Ok(r)) => PricingResult { id, ..r },
         Ok(Err(m)) => fail(id, m),
         Err(_) => fail(id, "internal error: pricing panicked".to_string()),
@@ -105,7 +121,7 @@ fn price_with_id(req: &PricingRequest, cal: &Calendar, id: String) -> PricingRes
 
 /// Never panics: panics inside pricing are caught and reported as errors.
 pub fn price_one(req: &PricingRequest, cal: &Calendar) -> PricingResult {
-    price_with_id(req, cal, req.bond.id.clone())
+    price_with_id(req, cal, None, req.bond.id.clone())
 }
 
 /// Smallest number of bonds per rayon task: keeps fork/join overhead low on small batches.
@@ -117,9 +133,14 @@ pub fn price_batch(reqs: &[PricingRequest], cal: &Calendar) -> Vec<PricingResult
 }
 
 /// `price_one` that consumes the request, moving its id into the result instead of copying it.
-pub fn price_one_owned(mut req: PricingRequest, cal: &Calendar) -> PricingResult {
+pub fn price_one_owned(req: PricingRequest, cal: &Calendar) -> PricingResult {
+    price_one_owned_with(req, cal, None)
+}
+
+/// As `price_one_owned`, with an optional zero curve (needed for `z_spread` quotes).
+pub fn price_one_owned_with(mut req: PricingRequest, cal: &Calendar, curve: Option<&Curve>) -> PricingResult {
     // Error messages quote the bond id, so it is moved out only after pricing.
-    let res = price_with_id(&req, cal, String::new());
+    let res = price_with_id(&req, cal, curve, String::new());
     PricingResult { id: std::mem::take(&mut req.bond.id), ..res }
 }
 

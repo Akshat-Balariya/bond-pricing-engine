@@ -108,6 +108,43 @@ The Rust side does strictly more work per bond (full risk set: Macaulay/modified
 
 Correctness cross-check (earlier run): on unadjusted-BDC semiannual yield-quoted rows, Python and Rust clean prices match to ~1e-11 per 100 (median); they differ by up to ~0.04 per 100 only on bonds with month-end maturities, where the engine applies its end-of-month rule and the baseline does not.
 
+## Head-to-head against another engine, QuantLib convention (2026-12-06, AC power, High performance plan)
+
+Compared with `Woundrite/Yubi_Bond-Pricing-Engine` (branch `improve`, commit `24ea4fa`, its own release profile, built with `cargo build --release --locked`) on the same generated bonds (`bench/gen_data.py`, converted to its JSON input). This engine ran with `--yield-convention quantlib` (the CLI default). Whole-process timings alternate the two programs run by run after a warm-up (7 runs at 10k, 5 at 100k, median [min-max]); "pricing only" for the other engine is `PricingEngine::price_batch` timed in-process by a small harness added locally (its JSON parse, 0.14 s per 100k rows, is excluded; its CLI writes every cash flow as pretty JSON, 1.6 GB per 100k rows).
+
+| Rows | Threads | This engine, whole run | Other engine, whole run | Ratio | Peak memory (this / other) |
+|---|---|---|---|---|---|
+| 10k | 1 | 30.6 ms [29.5-31.2] | 583 ms [578-588] | 19x | 9 / 314 MiB |
+| 10k | 32 | 16.3 ms [15.5-17.9] | 397 ms [386-400] | 24x | 23 / 344 MiB |
+| 100k | 1 | 225 ms [225-227] | 5,708 ms [5,702-5,725] | 25x | 36 / 2,544 MiB |
+| 100k | 8 | 52.7 ms [51.5-53.5] | 3,882 ms [3,840-3,919] | 74x | 29 / 2,579 MiB |
+| 100k | 32 | 44.0 ms [41.4-48.2] | 3,954 ms [3,914-4,062] | 90x | 59 / 2,658 MiB |
+
+| Rows | Threads | This engine, pricing only | Other engine, pricing only | Ratio |
+|---|---|---|---|---|
+| 100k | 1 | 151 ms [150-154] | 2,313 ms [2,286-2,325] | 15x |
+| 100k | 32 | 11.4 ms [11.0-11.7] | 336 ms [275-381] | 30x |
+| 1M | 1 | 1,495 ms [1,485-1,507] | 23.3 s [22.9-23.3] | 16x |
+| 1M | 8 | 220 ms [218-222] | 4.05 s [3.96-4.29] | 18x |
+| 1M | 32 | 110 ms [109-112] | 4.03 s [2.82-4.51] | 36x |
+
+The other engine's 1M-row whole run is not shown (about 16 GB of JSON output).
+
+### Cost of the QuantLib convention (this engine, pricing only, AC power)
+
+| Rows | Threads | `street` | `quantlib` |
+|---|---|---|---|
+| 100k | 1 | 96 ms | 151 ms |
+| 100k | 32 | 7.8 ms | 14.8 ms |
+| 1M | 1 | 958 ms (1.04M bonds/s) | 1,476 ms (0.68M bonds/s) |
+| 1M | 32 | 70 ms | 113 ms |
+
+QuantLib mode needs one `exp` per flow instead of one running multiplication. Demand analysis (`demand`, 100k bonds, 32 threads, four shocks, finite-difference check and clearing solve per bond): 41 ms.
+
+### Correctness against QuantLib 1.44
+
+500 seeded fixed-rate bonds (`tests/golden/quantlib_golden.csv`, generated with QuantLib 1.44 by the other repository's `scripts/gen_golden.py`): in `quantlib` mode all 500 match on clean price, accrued, modified duration (within 1e-6) and convexity (within 1e-4); the largest observed error is 5e-11. In `street` mode 249 of 500 match (ACT/360, ACT/365F and ACT/ACT ISDA differ by convention). Against the other engine on the 100k set, bonds with no business-day adjustment agree on 99.6% of rows; adjusted bonds differ because this engine discounts from adjusted pay dates and the other from unadjusted period ends.
+
 ## What changed
 
 ### Pass 1

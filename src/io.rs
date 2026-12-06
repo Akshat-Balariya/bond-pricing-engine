@@ -123,9 +123,11 @@ fn parse_row<'a>(at: impl Fn(usize) -> &'a str, cols: &Cols) -> Result<PricingRe
         QuoteInput::Yield(qv)
     } else if ["clean_price", "clean", "price"].iter().any(|k| qt.eq_ignore_ascii_case(k)) {
         QuoteInput::CleanPrice(qv)
+    } else if ["z_spread", "zspread", "z-spread"].iter().any(|k| qt.eq_ignore_ascii_case(k)) {
+        QuoteInput::ZSpread(qv)
     } else {
         let other = qt.to_ascii_lowercase();
-        return Err(Error::InvalidInput(format!("quote_type: '{other}' (expected yield|clean_price)")));
+        return Err(Error::InvalidInput(format!("quote_type: '{other}' (expected yield|clean_price|z_spread)")));
     };
     Ok(PricingRequest { bond, settle, input })
 }

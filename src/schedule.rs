@@ -432,6 +432,7 @@ pub(crate) fn build_validated(bond: &Bond, cal: &Calendar, settle: Option<Date>)
         // Fully settled leading flow: only its principal (outstanding notional) matters later.
         let skip = flows.is_empty() && settle.is_some_and(|s| end <= s && pay_date <= s);
 
+        let quantlib = crate::pricing::yield_convention() == crate::pricing::YieldConvention::QuantLib;
         let mut coupon = 0.0;
         let mut ref_s = start;
         let mut ref_e = end;
@@ -484,7 +485,7 @@ pub(crate) fn build_validated(bond: &Bond, cal: &Calendar, settle: Option<Date>)
             }
             let frac = match bond.day_count {
                 DayCount::ActActICMA => frac_icma,
-                DayCount::Thirty360US | DayCount::Thirty360E if regular => 1.0 / fpy as f64,
+                DayCount::Thirty360US | DayCount::Thirty360E if regular && !quantlib => 1.0 / fpy as f64,
                 DayCount::ActActISDA => match (prev_grid, end_year) {
                     (Some((y1, _)), Some((y2, jan1_y2))) => {
                         let f = isda_known_years(start, y1, end, y2, jan1_y2);

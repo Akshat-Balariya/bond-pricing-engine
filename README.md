@@ -25,6 +25,9 @@ to show per-row error isolation).
 | Command | Purpose |
 |---|---|
 | `bond-engine price --input F.csv [--holidays H.txt] [--output O.csv] [--threads N]` | Batch price a CSV; CSV to stdout or `--output`, summary to stderr |
+| `bond-engine price ... --curve C.csv` | Same, plus `quote_type = z_spread` rows priced off a zero curve |
+| `bond-engine demand --input F.csv --elasticity -3 --base-demand 1e6 [--offering 1.5e6]` | Demand, price/yield elasticity and clearing yield per bond |
+| `bond-engine calibrate --bids B.csv` | Fit an isoelastic demand curve to bids |
 | `bond-engine demo` | Price the bundled sample data |
 | `make test` | Full test suite (unit, property-based, adversarial) |
 | `make bench` | Criterion benchmarks |
@@ -56,6 +59,44 @@ CSV --io(parallel chunks)--> PricingRequest --batch(rayon par_iter)--> schedule 
 
 Holidays are data (`--holidays`), never hardcoded in the engine. `data/holidays_in.txt` is
 illustrative only.
+
+## Market data: zero curve
+
+`--curve data/sample_curve.csv` (`tenor_years,zero_rate`, continuously compounded decimals) lets a row carry
+`quote_type = z_spread` with `quote_value` = spread over the curve (0.003 = 30 bp). Discount factors are
+log-linear between nodes and flat-extrapolated; each flow is discounted at `DF(t) exp(-z t)` with `t` in ACT/365F
+from settlement. The curve price is converted to a clean price and then priced like any other quote, so
+yield and risk come out of the same analytics. Example: `data/sample_curve_bonds.csv`. A z-spread row without
+`--curve` fails that row only.
+
+## Investor demand and price elasticity of demand
+
+`bond-engine demand` attaches a demand model to every bond and reports (per bond, CSV):
+
+* `price_elasticity` = (P/Q) dQ/dP, `yield_semi_elasticity_per_bp` = (1/Q) dQ/dy_bp, `dq_dp` (notional per +1.00 price);
+* `fd_price_elasticity` / `fd_abs_error`: a central finite-difference check of the analytic value;
+* `demand_change_Xbp`, `arc_elasticity_Xbp` for each yield shock in `--shocks` (default -25,-10,10,25);
+* with `--offering S`: the clearing yield, price, demand and proceeds where demand equals the offered size.
+
+Models: `--model isoelastic --elasticity -3 --base-demand 1e6` (`Q = Q0 (P/P0)^eps`, `Q0` at the quoted price)
+and `--model logistic --max-demand 5e6 --midpoint-yield 0.07 --steepness 1.5` (demand rises with yield).
+`dP/dy` comes from the pricing engine, so the elasticity reflects the bond's own duration/convexity.
+`bond-engine calibrate --bids data/sample_bids.csv` fits `eps` by log-log OLS (reports R^2).
+Tests: `tests/curve_demand.rs` (exact isoelastic elasticity, finite-difference parity, law of demand,
+clearing equals offering, calibration recovery, invalid input).
+
+## Yield conventions
+
+`--yield-convention quantlib` (CLI default) matches QuantLib's `InterestRate(y, dc, Compounded, f)`: each flow
+is discounted at `(1 + y/f)^-(f * yearfraction)` accumulated pay date to pay date, the first flow over the
+remaining part of its period, and 30/360 coupons use the day-count fraction of each period.
+`tests/quantlib_parity.rs` checks all 500 seeded QuantLib 1.44 reference bonds (every frequency, six day
+counts, short and long front stubs, month-end schedules): clean price, accrued and modified duration
+within 1e-6, convexity within 1e-4 (observed worst error 5e-11).
+`--yield-convention street` discounts by regular coupon periods (Excel / SIFMA style). It differs from
+QuantLib on ACT/360, ACT/365F and ACT/ACT ISDA bonds. The library API itself defaults to `street`
+(`pricing::set_yield_convention` selects), which the older unit tests assume.
+QuantLib mode is about 1.5x slower on pricing (about 0.68M bonds/s per thread instead of 1.04M).
 
 ## Reproducibility
 
