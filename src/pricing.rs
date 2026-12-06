@@ -28,7 +28,7 @@
 use crate::date::Date;
 use crate::daycount::{day_count, year_fraction, year_fraction_icma, DayCount};
 use crate::error::{Error, Result};
-use crate::schedule::{quasi_date, Bond, CashFlow, Schedule};
+use crate::schedule::{quasi_date, Bond, CashFlow, Grid, Schedule};
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Risk {
@@ -96,7 +96,8 @@ fn seg(dc: DayCount, py: u32, qs: Date, qe: Date, a: Date, b: Date) -> f64 {
 /// Time in regular periods covered by [a, b] (a <= b <= period_end) within accrual period `i`,
 /// summed over its quasi-coupon periods. O(1) unless [a, b] reaches before the period's first
 /// quasi-period (long first stub, or settle before issue) where the quasi grid is walked back.
-fn periods_between(bond: &Bond, flows: &[CashFlow], i: usize, a: Date, b: Date) -> f64 {
+/// `off` is the number of leading flows of the full schedule not present in `flows`.
+fn periods_between(bond: &Bond, flows: &[CashFlow], off: usize, i: usize, a: Date, b: Date) -> f64 {
     let c = &flows[i];
     let py = bond.freq.per_year();
     if b <= a {
@@ -105,12 +106,13 @@ fn periods_between(bond: &Bond, flows: &[CashFlow], i: usize, a: Date, b: Date) 
     if c.ref_end == c.period_end && a >= c.ref_start {
         return seg(bond.day_count, py, c.ref_start, c.ref_end, a, b);
     }
-    let n = flows.len();
+    let n = flows.len() + off;
+    let grid = Grid::new(bond);
     let mut t = 0.0;
     let mut qe = c.period_end;
     // Bounded walk (validated bonds have < 12 * 1000 periods; settle may precede issue a bit).
     for j in 1..200_000 {
-        let qs = quasi_date(bond, n, i, c.period_end, j);
+        let qs = quasi_date(bond, &grid, n, i + off, c.period_end, j);
         if qe <= a {
             break;
         }
@@ -127,18 +129,17 @@ fn periods_between(bond: &Bond, flows: &[CashFlow], i: usize, a: Date, b: Date) 
 
 /// Length of accrual period `i` in regular periods (1.0 for regular periods).
 #[inline]
-fn period_len(bond: &Bond, flows: &[CashFlow], i: usize) -> f64 {
+fn period_len(bond: &Bond, flows: &[CashFlow], off: usize, i: usize) -> f64 {
     let c = &flows[i];
     if c.ref_start == c.period_start && c.ref_end == c.period_end {
         1.0
     } else {
-        periods_between(bond, flows, i, c.period_start, c.period_end)
+        periods_between(bond, flows, off, i, c.period_start, c.period_end)
     }
 }
 
 #[inline]
-fn make_ctx(bond: &Bond, sched: &Schedule, settle: Date) -> Option<Ctx> {
-    let flows = &sched.flows;
+fn make_ctx(bond: &Bond, flows: &[CashFlow], off: usize, settle: Date) -> Option<Ctx> {
     let n = flows.len();
     let first = flows.partition_point(|c| c.pay_date <= settle);
     if first >= n {
@@ -170,19 +171,19 @@ fn make_ctx(bond: &Bond, sched: &Schedule, settle: Date) -> Option<Ctx> {
         (n, 0.0)
     } else {
         let c = &flows[p];
-        let base = periods_between(bond, flows, p, settle, c.period_end);
+        let base = periods_between(bond, flows, off, p, settle, c.period_end);
         if p >= first {
             (p, base)
         } else {
             // Flows p..first-1 were paid early (pay_date <= settle < period_end).
             let mut e = base;
             for j in p + 1..=first {
-                e += period_len(bond, flows, j);
+                e += period_len(bond, flows, off, j);
             }
             (first, e)
         }
     };
-    let tau = if disc + 1 < n { period_len(bond, flows, disc + 1) } else { 1.0 };
+    let tau = if disc + 1 < n { period_len(bond, flows, off, disc + 1) } else { 1.0 };
     Some(Ctx { first, disc, w, tau, f: py as f64, zero: false, scale, dc: bond.day_count, settle })
 }
 
@@ -277,7 +278,7 @@ fn derivs_core(ctx: &Ctx, flows: &[CashFlow], y: f64) -> (f64, f64, f64, f64) {
 /// Coupon accrued in period `i` from its start to `to` (period_start <= to <= period_end),
 /// absolute currency units on the period's outstanding notional.
 #[inline]
-fn accrued_in_period(bond: &Bond, flows: &[CashFlow], i: usize, to: Date) -> f64 {
+fn accrued_in_period(bond: &Bond, flows: &[CashFlow], off: usize, i: usize, to: Date) -> f64 {
     let c = &flows[i];
     if to <= c.period_start {
         return 0.0;
@@ -289,7 +290,7 @@ fn accrued_in_period(bond: &Bond, flows: &[CashFlow], i: usize, to: Date) -> f64
             year_fraction_icma(c.period_start, s, c.ref_start, c.ref_end, py)
         } else {
             // Long first stub: exact sum over its quasi-coupon periods.
-            periods_between(bond, flows, i, c.period_start, s) / f64::from(py)
+            periods_between(bond, flows, off, i, c.period_start, s) / f64::from(py)
         }
     } else {
         year_fraction(bond.day_count, c.period_start, s)
@@ -303,11 +304,14 @@ fn accrued_in_period(bond: &Bond, flows: &[CashFlow], i: usize, to: Date) -> f64
 /// current period's coupon was already paid early (ex-coupon convention).
 #[inline]
 pub fn accrued_interest(bond: &Bond, sched: &Schedule, settle: Date) -> f64 {
+    accrued_core(bond, &sched.flows, 0, settle)
+}
+
+fn accrued_core(bond: &Bond, flows: &[CashFlow], off: usize, settle: Date) -> f64 {
     let py = bond.freq.per_year();
     if py == 0 {
         return 0.0;
     }
-    let flows = &sched.flows;
     let n = flows.len();
     let first = flows.partition_point(|c| c.pay_date <= settle);
     if first >= n {
@@ -316,7 +320,7 @@ pub fn accrued_interest(bond: &Bond, sched: &Schedule, settle: Date) -> f64 {
     let c = &flows[first];
     if c.period_end > settle && (first == 0 || flows[first - 1].period_end <= settle) {
         // Common case: settle inside the accrual period of the next payment.
-        return accrued_in_period(bond, flows, first, settle) * 100.0 / bond.face;
+        return accrued_in_period(bond, flows, off, first, settle) * 100.0 / bond.face;
     }
     let p = flows.partition_point(|c| c.period_end <= settle);
     let mut acc = 0.0;
@@ -324,7 +328,7 @@ pub fn accrued_interest(bond: &Bond, sched: &Schedule, settle: Date) -> f64 {
         acc += c.coupon; // pending: fully earned, still owed to the buyer
     }
     if p < n {
-        let a = accrued_in_period(bond, flows, p, settle);
+        let a = accrued_in_period(bond, flows, off, p, settle);
         if p >= first {
             acc += a;
         } else {
@@ -339,7 +343,7 @@ pub fn accrued_interest(bond: &Bond, sched: &Schedule, settle: Date) -> f64 {
 
 #[inline]
 pub fn dirty_price_from_yield(bond: &Bond, sched: &Schedule, settle: Date, ytm: f64) -> f64 {
-    match make_ctx(bond, sched, settle) {
+    match make_ctx(bond, &sched.flows, 0, settle) {
         Some(ctx) => price_core(&ctx, &sched.flows, ytm),
         None => 0.0,
     }
@@ -351,16 +355,65 @@ pub fn clean_price_from_yield(bond: &Bond, sched: &Schedule, settle: Date, ytm: 
 }
 
 pub fn yield_from_clean_price(bond: &Bond, sched: &Schedule, settle: Date, clean: f64) -> Result<f64> {
-    let fail = |m: &str| Error::NoConvergence(m.to_string());
-    let ctx = make_ctx(bond, sched, settle).ok_or_else(|| fail("no future cash flows"))?;
+    let ctx = make_ctx(bond, &sched.flows, 0, settle).ok_or_else(|| no_conv("no future cash flows"))?;
     if !clean.is_finite() {
-        return Err(fail("non-finite price"));
+        return Err(no_conv("non-finite price"));
     }
     let target = clean + accrued_interest(bond, sched, settle);
-    if !(target > 0.0) {
-        return Err(fail("price <= 0 is unattainable"));
+    solve_yield(bond, &ctx, &sched.flows, target)
+}
+
+fn no_conv(m: &str) -> Error {
+    Error::NoConvergence(m.to_string())
+}
+
+/// (P, dP/dy) per 100 face: the first two sums of `derivs_core`, computed identically.
+#[inline]
+fn price_d1_core(ctx: &Ctx, flows: &[CashFlow], y: f64) -> (f64, f64) {
+    let a = 1.0 + y / ctx.f;
+    if !(a > 0.0) {
+        return (f64::NAN, f64::NAN);
     }
-    let flows = &sched.flows;
+    let v = 1.0 / a;
+    let (mut s0, mut s1) = (0.0, 0.0);
+    if ctx.zero {
+        let la = a.ln();
+        for c in &flows[ctx.first..] {
+            let e = zero_t(ctx, c);
+            let pv = (c.coupon + c.principal) * (-e * la).exp();
+            s0 += pv;
+            s1 += e * pv;
+        }
+    } else {
+        for c in &flows[ctx.first..ctx.disc] {
+            s0 += c.coupon + c.principal;
+        }
+        if let Some((c0, rest)) = flows[ctx.disc..].split_first() {
+            let mut df = v.powf(ctx.w);
+            let mut e = ctx.w;
+            let pv = (c0.coupon + c0.principal) * df;
+            s0 += pv;
+            s1 += e * pv;
+            df *= if ctx.tau == 1.0 { v } else { v.powf(ctx.tau) };
+            e += ctx.tau;
+            for c in rest {
+                let pv = (c.coupon + c.principal) * df;
+                s0 += pv;
+                s1 += e * pv;
+                df *= v;
+                e += 1.0;
+            }
+        }
+    }
+    let k = ctx.scale;
+    (s0 * k, -s1 * k * v / ctx.f)
+}
+
+/// Yield whose dirty price equals `target` (per 100 face).
+fn solve_yield(bond: &Bond, ctx: &Ctx, flows: &[CashFlow], target: f64) -> Result<f64> {
+    if !(target > 0.0) {
+        return Err(no_conv("price <= 0 is unattainable"));
+    }
     let mut lo = -0.99 * ctx.f;
     let mut hi = 10.0_f64;
     let mut y = if bond.coupon_rate > lo + 1e-3 && bond.coupon_rate < hi { bond.coupon_rate } else { 0.05 };
@@ -374,7 +427,7 @@ pub fn yield_from_clean_price(bond: &Bond, sched: &Schedule, settle: Date, clean
     let mut dxold = hi - lo;
     let mut dx = dxold;
     for _ in 0..200 {
-        let (p, d1, _, _) = derivs_core(&ctx, flows, y);
+        let (p, d1) = price_d1_core(ctx, flows, y);
         let fv = p - target;
         if fv == 0.0 {
             converged = true;
@@ -411,24 +464,27 @@ pub fn yield_from_clean_price(bond: &Bond, sched: &Schedule, settle: Date, clean
         }
     }
     if !converged {
-        return Err(fail("max iterations reached"));
+        return Err(no_conv("max iterations reached"));
     }
-    let p = price_core(&ctx, flows, y);
+    let p = price_core(ctx, flows, y);
     if !p.is_finite() || (p - target).abs() > 1e-7 * target.max(1.0) {
-        return Err(fail("price outside attainable range for yields in (-0.99*f, 10]"));
+        return Err(no_conv("price outside attainable range for yields in (-0.99*f, 10]"));
     }
     Ok(y)
 }
 
 pub fn risk(bond: &Bond, sched: &Schedule, settle: Date, ytm: f64) -> Risk {
     let zero = Risk { macaulay: 0.0, modified: 0.0, convexity: 0.0, dv01: 0.0 };
-    let ctx = match make_ctx(bond, sched, settle) {
-        Some(c) => c,
-        None => return zero,
-    };
-    let (p, d1, d2, s1) = derivs_core(&ctx, &sched.flows, ytm);
+    match make_ctx(bond, &sched.flows, 0, settle) {
+        Some(ctx) => risk_from(&ctx, derivs_core(&ctx, &sched.flows, ytm), ytm),
+        None => zero,
+    }
+}
+
+#[inline]
+fn risk_from(ctx: &Ctx, (p, d1, d2, s1): (f64, f64, f64, f64), ytm: f64) -> Risk {
     if !(p != 0.0) || !p.is_finite() {
-        return zero;
+        return Risk { macaulay: 0.0, modified: 0.0, convexity: 0.0, dv01: 0.0 };
     }
     let mac = s1 / p / ctx.f;
     Risk {
@@ -443,4 +499,53 @@ pub fn risk(bond: &Bond, sched: &Schedule, settle: Date, ytm: f64) -> Risk {
 /// returns -(modified duration) * y  i.e. % price change per 1% relative yield change.
 pub fn price_yield_elasticity(bond: &Bond, sched: &Schedule, settle: Date, ytm: f64) -> f64 {
     -risk(bond, sched, settle, ytm).modified * ytm
+}
+
+/// Everything the batch reports for one bond, from one pricing context and one derivative pass.
+/// Bitwise identical to calling `clean_price_from_yield` / `yield_from_clean_price`,
+/// `accrued_interest`, `dirty_price_from_yield`, `risk` and `price_yield_elasticity` separately.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Analytics {
+    pub clean: f64,
+    pub dirty: f64,
+    pub accrued: f64,
+    pub ytm: f64,
+    pub risk: Risk,
+    pub elasticity: f64,
+}
+
+/// Quote for `analytics`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum Quote {
+    Yield(f64),
+    CleanPrice(f64),
+}
+
+/// See `Analytics`. `flows` may omit `off` fully settled leading flows of the full schedule.
+pub(crate) fn analytics(bond: &Bond, flows: &[CashFlow], off: usize, settle: Date, q: Quote) -> Result<Analytics> {
+    let ctx = make_ctx(bond, flows, off, settle);
+    let accrued = accrued_core(bond, flows, off, settle);
+    let (ytm, dirty_q) = match q {
+        Quote::Yield(y) => (y, None),
+        Quote::CleanPrice(clean) => {
+            let ctx = ctx.as_ref().ok_or_else(|| no_conv("no future cash flows"))?;
+            if !clean.is_finite() {
+                return Err(no_conv("non-finite price"));
+            }
+            (solve_yield(bond, ctx, flows, clean + accrued)?, Some(clean + accrued))
+        }
+    };
+    let zero = Risk { macaulay: 0.0, modified: 0.0, convexity: 0.0, dv01: 0.0 };
+    let (p, risk) = match &ctx {
+        Some(ctx) => {
+            let d = derivs_core(ctx, flows, ytm);
+            (d.0, risk_from(ctx, d, ytm))
+        }
+        None => (0.0, zero),
+    };
+    let (clean, dirty) = match (q, dirty_q) {
+        (Quote::CleanPrice(c), Some(d)) => (c, d),
+        _ => (p - accrued, p),
+    };
+    Ok(Analytics { clean, dirty, accrued, ytm, risk, elasticity: -risk.modified * ytm })
 }

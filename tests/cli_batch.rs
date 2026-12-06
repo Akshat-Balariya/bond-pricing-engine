@@ -159,3 +159,55 @@ fn writer_quoting_matches_csv_crate() {
     let theirs = String::from_utf8(w.into_inner().unwrap()).unwrap();
     assert_eq!(ours, theirs);
 }
+
+/// Large input (several parse chunks): parallel chunked parsing must give the same rows, order,
+/// row-numbered errors and prices as the single-chunk path a quote character forces.
+#[test]
+fn chunked_parsing_matches_single_chunk_parsing() {
+    let mut body = String::new();
+    for i in 0..20_000 {
+        match i % 997 {
+            3 => body.push_str("# a comment line
+"),
+            5 => body.push_str("
+"),
+            7 => body.push_str(&format!("BAD{i},100,0.05,2020-01-15,2030-01-15,semi,30/360,following,2025-03-03,yield,abc
+")),
+            _ => {}
+        }
+        let y = 0.02 + (i % 50) as f64 * 0.001;
+        body.push_str(&format!(
+            "B{i},100,0.0{},2020-01-15,2030-01-15,semi,30/360,following,2025-03-03,yield,{y}
+",
+            1 + i % 9
+        ));
+    }
+    let head = "id,face,coupon_rate,issue_date,maturity_date,frequency,day_count,bdc,settle_date,quote_type,quote_value
+";
+    let plain = format!("{head}{body}");
+    // Same data, but one id quoted: forces the sequential single-chunk path.
+    let quoted = plain.replacen("B0,", "\"B0\",", 1);
+    assert!(plain.len() > 1_000_000);
+    let a = read_requests(plain.as_bytes()).unwrap();
+    let b = read_requests(quoted.as_bytes()).unwrap();
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), 20_000 + 21);
+    let cal = Calendar::weekends_only();
+    let mut errors = 0;
+    for (n, (x, y)) in a.iter().zip(&b).enumerate() {
+        match (x, y) {
+            (Ok(p), Ok(q)) => {
+                assert_eq!(p.bond.id, q.bond.id, "row {}", n + 1);
+                let (rp, rq) = (price_one(p, &cal), price_one(q, &cal));
+                assert_eq!(rp.clean.to_bits(), rq.clean.to_bits());
+            }
+            (Err(e), Err(f)) => {
+                errors += 1;
+                assert_eq!(e, f);
+                assert!(e.to_string().starts_with(&format!("invalid input: row {}:", n + 1)), "{e}");
+            }
+            _ => panic!("row {} parsed differently", n + 1),
+        }
+    }
+    assert_eq!(errors, 21);
+}

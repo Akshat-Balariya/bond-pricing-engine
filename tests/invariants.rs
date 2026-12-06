@@ -1,7 +1,7 @@
 //! Property-based invariant proofs (proptest, deterministic: fixed ChaCha seed, 2000 cases each)
 //! plus an independent, deliberately naive reference pricer used as an oracle.
 
-use bond_engine::batch::{price_batch, price_one, PricingRequest, PricingResult, QuoteInput};
+use bond_engine::batch::{price_batch, price_batch_owned, price_one, PricingRequest, PricingResult, QuoteInput};
 use bond_engine::calendar::{BusinessDayConv, Calendar};
 use bond_engine::date::{days_in_month, Date};
 use bond_engine::daycount::{day_count, year_fraction, year_fraction_icma, DayCount};
@@ -782,6 +782,76 @@ fn batch_is_bitwise_deterministic_across_runs_and_thread_counts_and_ordered() {
         assert_eq!(bits(r), bits(&single), "row {i} batch != single");
     }
     assert!(errors >= 3000 / 17, "expected the planted invalid rows to be errors, got {errors}");
+}
+
+/// The batch pipeline step by step through the public API on the FULL schedule (how `price_one`
+/// worked before it skipped settled flows and fused the pricing passes). Returns the nine
+/// output values or the error text.
+fn reference_price_one(req: &PricingRequest, cal: &Calendar) -> Result<[f64; 9], String> {
+    let b = &req.bond;
+    b.validate().map_err(|e| e.to_string())?;
+    let s = req.settle;
+    let sched = build_schedule(b, cal).map_err(|e| e.to_string())?;
+    if sched.flows.last().map_or(true, |f| f.pay_date <= s) {
+        return Err("final payment".into());
+    }
+    let (clean, ytm) = match req.input {
+        QuoteInput::Yield(y) => (clean_price_from_yield(b, &sched, s, y), y),
+        QuoteInput::CleanPrice(p) => (p, yield_from_clean_price(b, &sched, s, p).map_err(|e| e.to_string())?),
+    };
+    let accrued = accrued_interest(b, &sched, s);
+    let dirty = match req.input {
+        QuoteInput::Yield(_) => dirty_price_from_yield(b, &sched, s, ytm),
+        QuoteInput::CleanPrice(_) => clean + accrued,
+    };
+    let r = risk(b, &sched, s, ytm);
+    let el = price_yield_elasticity(b, &sched, s, ytm);
+    Ok([clean, dirty, accrued, ytm, r.macaulay, r.modified, r.convexity, r.dv01, el])
+}
+
+#[test]
+fn prop_fast_batch_path_is_bitwise_equal_to_full_schedule_reference() {
+    // Covers settled-flow skipping (any settle, payment lags via BDCs), amortization, first
+    // coupons and both quote types, with and without holidays.
+    let hol = Calendar::with_holidays((0..4000).map(|k| d(1990, 1, 1).add_days(k * 7 + (k % 5))).collect());
+    check(31, params(), |p| {
+        let c = make(&p)?;
+        for cal in [Calendar::weekends_only(), hol.clone()] {
+            let yreq = PricingRequest { bond: c.bond.clone(), settle: c.settle, input: QuoteInput::Yield(c.y) };
+            let mut reqs = vec![yreq];
+            if let Ok(v) = reference_price_one(&reqs[0], &cal) {
+                if v[0] > 0.0 && v[0].is_finite() {
+                    reqs.push(PricingRequest { bond: c.bond.clone(), settle: c.settle, input: QuoteInput::CleanPrice(v[0]) });
+                }
+            }
+            for req in &reqs {
+                let fast = price_one(req, &cal);
+                match reference_price_one(req, &cal) {
+                    Ok(v) if v.iter().all(|x| x.is_finite()) => {
+                        prop_assert!(fast.error.is_none(), "unexpected error {:?}", fast.error);
+                        let want: Vec<u64> = v.iter().map(|x| x.to_bits()).collect();
+                        prop_assert_eq!(bits(&fast), want);
+                    }
+                    _ => prop_assert!(fast.error.is_some(), "reference failed but fast path priced"),
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn owned_batch_equals_borrowed_batch() {
+    let reqs = corpus(3000, 777);
+    let cal = Calendar::weekends_only();
+    let a = price_batch(&reqs, &cal);
+    let b = price_batch_owned(reqs, &cal);
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!(x.id, y.id);
+        assert_eq!(x.error, y.error);
+        assert_eq!(bits(x), bits(y));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

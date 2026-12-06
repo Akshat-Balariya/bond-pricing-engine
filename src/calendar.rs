@@ -13,17 +13,33 @@ pub enum BusinessDayConv {
 
 impl BusinessDayConv {
     /// Parse "unadjusted"/"following"/"modified_following"/"mf"/"preceding" (case-insens).
+    /// Normalizes on the stack (no allocation per call): ASCII-lowercased, ' ' and '-' read as '_'.
     pub fn parse(s: &str) -> Option<BusinessDayConv> {
-        let u = s.trim().to_ascii_lowercase().replace([' ', '-'], "_");
-        match u.as_str() {
-            "unadjusted" | "none" => Some(BusinessDayConv::Unadjusted),
-            "following" | "f" => Some(BusinessDayConv::Following),
-            "modified_following" | "modifiedfollowing" | "mf" => {
-                Some(BusinessDayConv::ModifiedFollowing)
-            }
-            "preceding" | "p" => Some(BusinessDayConv::Preceding),
-            _ => None,
+        use BusinessDayConv::*;
+        const NAMES: [(&[u8], BusinessDayConv); 9] = [
+            (b"unadjusted", Unadjusted),
+            (b"none", Unadjusted),
+            (b"following", Following),
+            (b"f", Following),
+            (b"modified_following", ModifiedFollowing),
+            (b"modifiedfollowing", ModifiedFollowing),
+            (b"mf", ModifiedFollowing),
+            (b"preceding", Preceding),
+            (b"p", Preceding),
+        ];
+        let t = s.trim().as_bytes();
+        let mut buf = [0u8; 18]; // longest name: "modified_following"
+        if t.len() > buf.len() {
+            return None;
         }
+        for (o, &c) in buf.iter_mut().zip(t) {
+            *o = match c {
+                b' ' | b'-' => b'_',
+                c => c.to_ascii_lowercase(),
+            };
+        }
+        let u = &buf[..t.len()];
+        NAMES.iter().find(|(n, _)| *n == u).map(|&(_, b)| b)
     }
 }
 
@@ -56,6 +72,9 @@ impl Calendar {
             BusinessDayConv::Following => self.roll(d, 1),
             BusinessDayConv::Preceding => self.roll(d, -1),
             BusinessDayConv::ModifiedFollowing => {
+                if self.is_business_day(d) {
+                    return d; // no roll, so no month check needed
+                }
                 let f = self.roll(d, 1);
                 if f.ymd().1 != d.ymd().1 {
                     self.roll(d, -1)
@@ -63,6 +82,21 @@ impl Calendar {
                     f
                 }
             }
+        }
+    }
+
+    /// `adjust(d, ModifiedFollowing)` when the caller knows `next_month`, the first day of the
+    /// month after `d`'s month: a forward roll that reaches it changed month.
+    #[inline]
+    pub(crate) fn modified_following_before(&self, d: Date, next_month: Date) -> Date {
+        if self.is_business_day(d) {
+            return d;
+        }
+        let f = self.roll(d, 1);
+        if f >= next_month {
+            self.roll(d, -1)
+        } else {
+            f
         }
     }
 

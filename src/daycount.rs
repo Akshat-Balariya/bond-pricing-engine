@@ -17,23 +17,36 @@ pub enum DayCount {
 
 impl DayCount {
     /// Parse names such as "30/360", "30E/360", "ACT/360", "ACT/365F", "ACT/ACT", "ACT/ACT ICMA" (case-insens).
+    /// Compares ASCII-case-insensitively in place (no allocation per call).
     pub fn parse(s: &str) -> Option<DayCount> {
-        let u = s.trim().to_ascii_uppercase();
-        Some(match u.as_str() {
-            "30/360" | "30U/360" | "30/360 US" | "30/360 BOND BASIS" | "BOND BASIS" => {
-                DayCount::Thirty360US
-            }
-            "30E/360" | "30/360E" | "30/360 EUROBOND" | "EUROBOND BASIS" => DayCount::Thirty360E,
-            "ACT/360" | "ACTUAL/360" => DayCount::Act360,
-            "ACT/365F" | "ACT/365" | "ACT/365 FIXED" | "ACTUAL/365F" | "ACTUAL/365" => {
-                DayCount::Act365F
-            }
-            "ACT/ACT" | "ACT/ACT ISDA" | "ACTUAL/ACTUAL" | "ACTUAL/ACTUAL ISDA" => {
-                DayCount::ActActISDA
-            }
-            "ACT/ACT ICMA" | "ACT/ACT ISMA" | "ACTUAL/ACTUAL ICMA" => DayCount::ActActICMA,
-            _ => return None,
-        })
+        use DayCount::*;
+        const NAMES: [(&str, DayCount); 23] = [
+            ("30/360", Thirty360US),
+            ("30U/360", Thirty360US),
+            ("30/360 US", Thirty360US),
+            ("30/360 BOND BASIS", Thirty360US),
+            ("BOND BASIS", Thirty360US),
+            ("30E/360", Thirty360E),
+            ("30/360E", Thirty360E),
+            ("30/360 EUROBOND", Thirty360E),
+            ("EUROBOND BASIS", Thirty360E),
+            ("ACT/360", Act360),
+            ("ACTUAL/360", Act360),
+            ("ACT/365F", Act365F),
+            ("ACT/365", Act365F),
+            ("ACT/365 FIXED", Act365F),
+            ("ACTUAL/365F", Act365F),
+            ("ACTUAL/365", Act365F),
+            ("ACT/ACT", ActActISDA),
+            ("ACT/ACT ISDA", ActActISDA),
+            ("ACTUAL/ACTUAL", ActActISDA),
+            ("ACTUAL/ACTUAL ISDA", ActActISDA),
+            ("ACT/ACT ICMA", ActActICMA),
+            ("ACT/ACT ISMA", ActActICMA),
+            ("ACTUAL/ACTUAL ICMA", ActActICMA),
+        ];
+        let t = s.trim();
+        NAMES.iter().find(|(n, _)| t.eq_ignore_ascii_case(n)).map(|&(_, d)| d)
     }
 }
 
