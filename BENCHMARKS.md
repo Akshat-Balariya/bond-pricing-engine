@@ -31,8 +31,8 @@ All figures below were measured on 2026-12-06 with the laptop on AC power (Windo
 
 | Threads | Pricing time (3 runs) | Pricing throughput | Wall (parse + price + write) |
 |---|---|---|---|
-| 1 | 243 - 245 ms | 408k - 412k bonds/s | 0.52 s |
-| 32 (default) | 31 - 51 ms | 1.96M - 3.20M bonds/s | 0.29 s |
+| 1 | 243 - 245 ms | 408k - 412k bonds/s | 0.43 s |
+| 32 (default) | 31 - 51 ms | 1.96M - 3.20M bonds/s | 0.16 - 0.20 s |
 
 Pricing speedup from 1 to 32 threads is about 8-13x (hybrid CPU: 16 of the 32 logical threads are E-cores / hyperthreads, so sub-linear scaling is expected; the default-thread runs are noisy). Determinism (bitwise-identical output across thread counts and runs) is enforced by tests, not just by this benchmark.
 
@@ -71,7 +71,7 @@ Correctness cross-check (earlier run): on unadjusted-BDC semiannual yield-quoted
 ## Findings / hot spots
 
 - Schedule construction is still the largest compute cost: ~0.93 us per 10y semiannual bond versus 52 ns for a price evaluation and ~295 ns for a full yield solve (30y monthly bonds take ~12.6 us to build). Single-threaded the mixed book averages ~2.4 us per bond.
-- End-to-end wall time is dominated by I/O, not pricing: at default threads pricing is ~0.03-0.05 s of a ~0.29 s run, so ~0.25 s (parse + 10-decimal formatting + write of 100k rows) is single-threaded CSV work. Further pricing speedups barely move CLI wall time; parallel parsing / faster float formatting would.
+- End-to-end wall time is still mostly I/O: at default threads pricing is ~0.03-0.05 s of a ~0.16-0.20 s run. Field parsing and output formatting are now parallel (allocation-free formatting into per-chunk buffers, column indices resolved once, no result cloning), cutting wall time from ~0.32 s to ~0.16-0.20 s (5 runs each, same machine, byte-identical output, old vs new binary). What remains single-threaded is CSV tokenizing and the file read/write.
 - Small batches under-use the machine: price_batch at 1k bonds reaches 3.1M/s versus 4.2M/s at 100k (rayon fork/join overhead and ramp-up).
 - Caching schedules would help only if bonds are re-priced repeatedly (e.g. scenario/risk ladders).
 

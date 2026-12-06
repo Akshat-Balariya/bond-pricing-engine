@@ -135,3 +135,27 @@ fn csv_write_format() {
     let mut rdr = csv::Reader::from_reader(out.as_bytes());
     assert_eq!(rdr.records().count(), 2);
 }
+
+/// The hand-rolled parallel writer must quote exactly like the `csv` crate (ids/errors with
+/// commas, quotes and newlines) and emit empty numeric fields for error rows.
+#[test]
+fn writer_quoting_matches_csv_crate() {
+    let nasty = ["plain", "a,b", "say \"hi\"", "line\nbreak", "cr\rhere", "", " padded "];
+    let mut res = Vec::new();
+    for (i, id) in nasty.iter().enumerate() {
+        let mut r = PricingResult { id: id.to_string(), clean: 99.5, dirty: 100.25, ..Default::default() };
+        if i % 2 == 0 {
+            r.error = Some(format!("bad, \"value\" {i}\nline2"));
+        }
+        res.push(r);
+    }
+    let ours = csv_of(&res);
+    let mut w = csv::Writer::from_writer(Vec::new());
+    w.write_record(["id", "clean", "dirty", "accrued", "ytm", "macaulay", "modified", "convexity", "dv01", "elasticity", "error"]).unwrap();
+    for r in &res {
+        let f = |x: f64| if r.error.is_some() { String::new() } else { format!("{x:.10}") };
+        w.write_record([r.id.clone(), f(r.clean), f(r.dirty), f(r.accrued), f(r.ytm), f(r.macaulay), f(r.modified), f(r.convexity), f(r.dv01), f(r.elasticity), r.error.clone().unwrap_or_default()]).unwrap();
+    }
+    let theirs = String::from_utf8(w.into_inner().unwrap()).unwrap();
+    assert_eq!(ours, theirs);
+}

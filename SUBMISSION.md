@@ -1,8 +1,8 @@
 # SUBMISSION
 
 **Submission Header:** Problem 1 – High-Precision Bond Pricing Engine
-**Candidate Name:** [FULL NAME]
-**Institution & Roll Identifier:** [COLLEGE NAME | ROLL NUMBER]
+**Candidate Name:** Akshat Balariya
+**Institution & Roll Identifier:** VIT Bhopal University | 23BCE11100
 **GitHub Repository Link:** https://github.com/Akshat-Balariya/bond-pricing-engine
 **Target Commit Hash:** 4a7ceb39a482758138b3fdc8281898a6d734bd10
 
@@ -34,12 +34,12 @@ Adversarial cases: settlement around coupon/issue/maturity dates; Feb 29 and mon
 ## 6. Empirical Benchmarks & Performance Metrics
 Environment: i9-14900HX (32 threads), Windows 11, rustc 1.100.1, release with fat LTO, AC power; settle 2026-12-09, weekends-only calendar, 100k generated bonds (seeded; details in `BENCHMARKS.md`).
 - 10y semiannual: schedule build 0.93 µs, price evaluation 52 ns, yield solve 295 ns, risk 66 ns.
-- Batch of 100k bonds: ~410k bonds/s on 1 thread, ~2–3M bonds/s on 32 threads (pricing only; whole CLI run 0.29 s).
+- Batch of 100k bonds: ~410k bonds/s on 1 thread, ~2–3M bonds/s on 32 threads (pricing only; whole CLI run ~0.16-0.20 s).
 - Versus naive CPython on the 11% of rows it supports: ~19–21× (1 thread), ~88–94× (32 threads), compute only; unvectorized Python overstates a numpy comparison.
 Caveat: laptop, not isolated; 32-thread runs vary 2–3M/s.
 
 ## 7. Trade-Off Analysis & Scalability Limits
-Bottlenecks at 10× scale: single-threaded CSV parse/write is ~85% of wall time (fix: chunked parallel parse, or a binary/Arrow input); schedule build dominates compute (fix: cache schedules for identical terms in scenario/risk ladders); rayon overhead hurts small batches (fix: chunk size tuning). Not modelled: record dates, floating-rate and callable bonds.
+Bottlenecks at 10× scale: CSV tokenizing and file I/O are still the largest share of wall time (field parsing and formatting are already parallel; next: chunked parallel tokenizing, or a binary/Arrow input); schedule build dominates compute (fix: cache schedules for identical terms in scenario/risk ladders); rayon overhead hurts small batches (fix: chunk size tuning). Not modelled: record dates, floating-rate and callable bonds.
 
 ## 8. AI Assistance Audit Log
 Tools: Claude Code with Claude Sonnet 5.5 (lead and simpler modules) and Claude Opus (audit and fixes), orchestrated as parallel subagents with frozen module signatures.

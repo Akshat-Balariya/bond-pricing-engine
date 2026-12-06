@@ -58,13 +58,13 @@ fn run_batch(
         }
     }
     let t0 = Instant::now();
-    let priced = price_batch(&reqs, cal);
+    let mut priced: Vec<Option<PricingResult>> = price_batch(&reqs, cal).into_iter().map(Some).collect();
     let elapsed = t0.elapsed();
     let results: Vec<PricingResult> = slots
         .into_iter()
         .enumerate()
         .map(|(i, s)| match s {
-            Ok(k) => priced[k].clone(),
+            Ok(k) => priced[k].take().expect("each slot used once"),
             Err(msg) => PricingResult { id: format!("row{}", i + 1), error: Some(msg), ..Default::default() },
         })
         .collect();

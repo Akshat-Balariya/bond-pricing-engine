@@ -11,6 +11,7 @@ use crate::date::Date;
 use crate::daycount::DayCount;
 use crate::error::{Error, Result};
 use crate::schedule::{Bond, Frequency};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
@@ -47,42 +48,84 @@ fn parse_amortization(v: &str) -> Result<Vec<(Date, f64)>> {
     Ok(out)
 }
 
-fn parse_row(rec: &csv::StringRecord, idx: &HashMap<String, usize>) -> Result<PricingRequest> {
-    let get = |name: &str| -> &str { idx.get(name).and_then(|&i| rec.get(i)).map(str::trim).unwrap_or("") };
-    let req = |name: &str| -> Result<&str> {
-        let v = get(name);
+/// Column positions resolved once from the header (avoids per-row string-keyed lookups).
+struct Cols {
+    id: usize,
+    face: usize,
+    coupon_rate: usize,
+    issue_date: usize,
+    maturity_date: usize,
+    frequency: usize,
+    day_count: usize,
+    bdc: usize,
+    settle_date: usize,
+    quote_type: usize,
+    quote_value: usize,
+    first_coupon: Option<usize>,
+    amortization: Option<usize>,
+}
+
+impl Cols {
+    fn from_index(idx: &HashMap<String, usize>) -> Cols {
+        let c = |n: &str| idx[n];
+        Cols {
+            id: c("id"),
+            face: c("face"),
+            coupon_rate: c("coupon_rate"),
+            issue_date: c("issue_date"),
+            maturity_date: c("maturity_date"),
+            frequency: c("frequency"),
+            day_count: c("day_count"),
+            bdc: c("bdc"),
+            settle_date: c("settle_date"),
+            quote_type: c("quote_type"),
+            quote_value: c("quote_value"),
+            first_coupon: idx.get("first_coupon").copied(),
+            amortization: idx.get("amortization").copied(),
+        }
+    }
+}
+
+fn parse_row(rec: &csv::StringRecord, cols: &Cols) -> Result<PricingRequest> {
+    let at = |i: usize| -> &str { rec.get(i).map(str::trim).unwrap_or("") };
+    let opt = |i: Option<usize>| -> &str { i.map_or("", at) };
+    let req = |name: &str, i: usize| -> Result<&str> {
+        let v = at(i);
         if v.is_empty() {
             Err(Error::InvalidInput(format!("missing value for '{name}'")))
         } else {
             Ok(v)
         }
     };
-    let id = req("id")?.to_string();
-    let freq_s = req("frequency")?;
-    let dc_s = req("day_count")?;
-    let bdc_s = req("bdc")?;
+    let id = req("id", cols.id)?.to_string();
+    let freq_s = req("frequency", cols.frequency)?;
+    let dc_s = req("day_count", cols.day_count)?;
+    let bdc_s = req("bdc", cols.bdc)?;
     let bond = Bond {
         id,
-        face: parse_f64("face", req("face")?)?,
-        coupon_rate: parse_f64("coupon_rate", req("coupon_rate")?)?,
-        issue_date: parse_date("issue_date", req("issue_date")?)?,
-        maturity: parse_date("maturity_date", req("maturity_date")?)?,
+        face: parse_f64("face", req("face", cols.face)?)?,
+        coupon_rate: parse_f64("coupon_rate", req("coupon_rate", cols.coupon_rate)?)?,
+        issue_date: parse_date("issue_date", req("issue_date", cols.issue_date)?)?,
+        maturity: parse_date("maturity_date", req("maturity_date", cols.maturity_date)?)?,
         freq: Frequency::parse(freq_s).ok_or_else(|| Error::InvalidInput(format!("frequency: '{freq_s}'")))?,
         day_count: DayCount::parse(dc_s).ok_or_else(|| Error::InvalidInput(format!("day_count: '{dc_s}'")))?,
         bdc: BusinessDayConv::parse(bdc_s).ok_or_else(|| Error::InvalidInput(format!("bdc: '{bdc_s}'")))?,
-        first_coupon: match get("first_coupon") {
+        first_coupon: match opt(cols.first_coupon) {
             "" => None,
             v => Some(parse_date("first_coupon", v)?),
         },
-        amortization: parse_amortization(get("amortization"))?,
+        amortization: parse_amortization(opt(cols.amortization))?,
     };
-    let settle = parse_date("settle_date", req("settle_date")?)?;
-    let qv = parse_f64("quote_value", req("quote_value")?)?;
-    let qt = req("quote_type")?.to_ascii_lowercase();
-    let input = match qt.as_str() {
-        "yield" | "ytm" => QuoteInput::Yield(qv),
-        "clean_price" | "clean" | "price" => QuoteInput::CleanPrice(qv),
-        other => return Err(Error::InvalidInput(format!("quote_type: '{other}' (expected yield|clean_price)"))),
+    let settle = parse_date("settle_date", req("settle_date", cols.settle_date)?)?;
+    let qv = parse_f64("quote_value", req("quote_value", cols.quote_value)?)?;
+    let qt = req("quote_type", cols.quote_type)?;
+    let input = if qt.eq_ignore_ascii_case("yield") || qt.eq_ignore_ascii_case("ytm") {
+        QuoteInput::Yield(qv)
+    } else if ["clean_price", "clean", "price"].iter().any(|k| qt.eq_ignore_ascii_case(k)) {
+        QuoteInput::CleanPrice(qv)
+    } else {
+        let other = qt.to_ascii_lowercase();
+        return Err(Error::InvalidInput(format!("quote_type: '{other}' (expected yield|clean_price)")));
     };
     Ok(PricingRequest { bond, settle, input })
 }
@@ -106,15 +149,20 @@ pub fn read_requests<R: Read>(r: R) -> Result<Vec<Result<PricingRequest>>> {
     if !missing.is_empty() {
         return Err(Error::InvalidInput(format!("missing required column(s): {}", missing.join(", "))));
     }
-    let mut out = Vec::new();
-    for (n, rec) in rdr.records().enumerate() {
-        let row = n + 1;
-        out.push(match rec {
-            Err(e) => Err(Error::InvalidInput(format!("row {row}: {e}"))),
-            Ok(rec) => parse_row(&rec, &idx).map_err(|e| Error::InvalidInput(format!("row {row}: {e}"))),
-        });
-    }
-    Ok(out)
+    let cols = Cols::from_index(&idx);
+    // Tokenizing is sequential (cheap); field parsing/validation runs in parallel, order preserved.
+    let records: Vec<std::result::Result<csv::StringRecord, csv::Error>> = rdr.records().collect();
+    Ok(records
+        .into_par_iter()
+        .enumerate()
+        .map(|(n, rec)| {
+            let row = n + 1;
+            match rec {
+                Err(e) => Err(Error::InvalidInput(format!("row {row}: {e}"))),
+                Ok(rec) => parse_row(&rec, &cols).map_err(|e| Error::InvalidInput(format!("row {row}: {e}"))),
+            }
+        })
+        .collect())
 }
 
 pub fn read_holidays<R: Read>(mut r: R) -> Result<Calendar> {
@@ -135,26 +183,51 @@ pub fn read_holidays<R: Read>(mut r: R) -> Result<Calendar> {
 const HEADER: [&str; 11] =
     ["id", "clean", "dirty", "accrued", "ytm", "macaulay", "modified", "convexity", "dv01", "elasticity", "error"];
 
-pub fn write_results<W: Write>(w: W, results: &[PricingResult]) -> Result<()> {
-    let mut wtr = csv::Writer::from_writer(w);
-    wtr.write_record(HEADER).map_err(io_err)?;
-    for r in results {
-        let f = |x: f64| if r.error.is_some() { String::new() } else { format!("{x:.10}") };
-        wtr.write_record([
-            r.id.clone(),
-            f(r.clean),
-            f(r.dirty),
-            f(r.accrued),
-            f(r.ytm),
-            f(r.macaulay),
-            f(r.modified),
-            f(r.convexity),
-            f(r.dv01),
-            f(r.elasticity),
-            r.error.clone().unwrap_or_default(),
-        ])
-        .map_err(io_err)?;
+/// CSV-quote a field exactly as the `csv` crate's "necessary" style does.
+fn push_field(buf: &mut Vec<u8>, v: &str) {
+    if v.bytes().any(|c| matches!(c, b',' | b'"' | b'\n' | b'\r')) {
+        buf.push(b'"');
+        for c in v.bytes() {
+            if c == b'"' {
+                buf.push(b'"');
+            }
+            buf.push(c);
+        }
+        buf.push(b'"');
+    } else {
+        buf.extend_from_slice(v.as_bytes());
     }
-    wtr.flush().map_err(io_err)?;
+}
+
+fn format_chunk(chunk: &[PricingResult]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(chunk.len() * 140);
+    for r in chunk {
+        push_field(&mut buf, &r.id);
+        let vals = [r.clean, r.dirty, r.accrued, r.ytm, r.macaulay, r.modified, r.convexity, r.dv01, r.elasticity];
+        for x in vals {
+            buf.push(b',');
+            if r.error.is_none() {
+                let _ = write!(buf, "{x:.10}");
+            }
+        }
+        buf.push(b',');
+        if let Some(e) = &r.error {
+            push_field(&mut buf, e);
+        }
+        buf.push(b'\n');
+    }
+    buf
+}
+
+pub fn write_results<W: Write>(mut w: W, results: &[PricingResult]) -> Result<()> {
+    w.write_all(HEADER.join(",").as_bytes()).map_err(io_err)?;
+    w.write_all(b"
+").map_err(io_err)?;
+    // Rows are formatted in parallel in fixed-size chunks and written in order (deterministic).
+    let chunks: Vec<Vec<u8>> = results.par_chunks(2048).map(format_chunk).collect();
+    for c in &chunks {
+        w.write_all(c).map_err(io_err)?;
+    }
+    w.flush().map_err(io_err)?;
     Ok(())
 }
