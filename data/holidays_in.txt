@@ -1,0 +1,37 @@
+# ILLUSTRATIVE list of Indian market holidays (weekdays only) for 2025-2027.
+# NOT authoritative: dates of lunar-calendar holidays are approximate. Replace with the official
+# exchange/RBI holiday calendar for production use. Format: one YYYY-MM-DD per line.
+2025-02-26 # Maha Shivaratri
+2025-03-14 # Holi
+2025-03-31 # Id-ul-Fitr
+2025-04-10 # Mahavir Jayanti
+2025-04-14 # Ambedkar Jayanti
+2025-04-18 # Good Friday
+2025-05-01 # Maharashtra Day
+2025-08-15 # Independence Day
+2025-08-27 # Ganesh Chaturthi
+2025-10-02 # Gandhi Jayanti / Dussehra
+2025-10-21 # Diwali (Laxmi Puja)
+2025-10-22 # Diwali Balipratipada
+2025-11-05 # Guru Nanak Jayanti
+2025-12-25 # Christmas
+2026-01-26 # Republic Day
+2026-03-03 # Holi
+2026-03-26 # Ram Navami
+2026-04-03 # Good Friday
+2026-04-14 # Ambedkar Jayanti
+2026-05-01 # Maharashtra Day
+2026-09-14 # Ganesh Chaturthi
+2026-10-02 # Gandhi Jayanti
+2026-11-10 # Diwali Balipratipada
+2026-11-24 # Guru Nanak Jayanti
+2026-12-25 # Christmas
+2027-01-26 # Republic Day
+2027-03-22 # Holi
+2027-03-26 # Good Friday
+2027-04-14 # Ambedkar Jayanti
+2027-05-03 # Maharashtra Day (observed)
+2027-08-16 # Independence Day (observed)
+2027-10-20 # Dussehra
+2027-11-09 # Diwali Balipratipada
+2027-12-24 # Christmas (observed)
