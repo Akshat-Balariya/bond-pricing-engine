@@ -23,7 +23,7 @@ Laptop-class hybrid CPU, not pinned, not isolated; expect a few percent run-to-r
 
 ## Results
 
-All figures below were re-measured on 2026-12-06 with the laptop on AC power (Windows "High performance" plan, no cargo/rustc running), on commit `3aebce7`. An earlier run on battery was about 3x slower and is superseded.
+All figures below were measured on 2026-12-06 with the laptop on AC power (Windows "High performance" plan, no other cargo/rustc jobs running), on the final audited code (commit `56f8c7b`). Earlier runs on battery were about 3x slower and are superseded.
 
 ### End-to-end CLI, 100k bonds (`bond-engine price`)
 
@@ -31,24 +31,24 @@ All figures below were re-measured on 2026-12-06 with the laptop on AC power (Wi
 
 | Threads | Pricing time (3 runs) | Pricing throughput | Wall (parse + price + write) |
 |---|---|---|---|
-| 1 | 361 - 366 ms | 273k - 277k bonds/s | 0.61 s |
-| 32 (default) | 37 - 43 ms | 2.30M - 2.67M bonds/s | 0.34 s |
+| 1 | 243 - 245 ms | 408k - 412k bonds/s | 0.52 s |
+| 32 (default) | 31 - 51 ms | 1.96M - 3.20M bonds/s | 0.29 s |
 
-Pricing speedup from 1 to 32 threads is about 9.5x (hybrid CPU: 16 of the 32 logical threads are E-cores / hyperthreads, so sub-linear scaling is expected). Output at 1 thread and default threads is byte-identical (verified on the earlier run with `cmp`).
+Pricing speedup from 1 to 32 threads is about 8-13x (hybrid CPU: 16 of the 32 logical threads are E-cores / hyperthreads, so sub-linear scaling is expected; the default-thread runs are noisy). Determinism (bitwise-identical output across thread counts and runs) is enforced by tests, not just by this benchmark.
 
 ### Criterion (`cargo bench`, in-memory, no I/O)
 
 | Benchmark | Time | Throughput |
 |---|---|---|
-| schedule build, 10y semiannual | 1.45 us | 690k/s |
-| schedule build, 30y monthly (360 flows) | 20.2 us | 49.5k/s |
-| dirty price from yield, 10y semi (20 flows) | 58 ns | 17.1M/s |
-| dirty price from yield, 30y monthly | 319 ns | 3.1M/s |
-| yield from clean price, 10y semi | 307 ns | 3.3M/s |
-| risk (Mac/mod dur, convexity, DV01), 10y semi | 77 ns | 13M/s |
-| price_batch, 1,000 bonds | 431 us | 2.32M bonds/s |
-| price_batch, 10,000 bonds | 3.59 ms | 2.79M bonds/s |
-| price_batch, 100,000 bonds | 33.5 ms | 2.98M bonds/s |
+| schedule build, 10y semiannual | 0.93 us | 1.07M/s |
+| schedule build, 30y monthly (360 flows) | 12.6 us | 79k/s |
+| dirty price from yield, 10y semi (20 flows) | 52 ns | 19M/s |
+| dirty price from yield, 30y monthly | 309 ns | 3.2M/s |
+| yield from clean price, 10y semi | 295 ns | 3.4M/s |
+| risk (Mac/mod dur, convexity, DV01), 10y semi | 66 ns | 15M/s |
+| price_batch, 1,000 bonds | 325 us | 3.08M bonds/s |
+| price_batch, 10,000 bonds | 2.66 ms | 3.77M bonds/s |
+| price_batch, 100,000 bonds | 24.0 ms | 4.18M bonds/s |
 
 (Criterion central estimates; `sample_size` 10-30, ~1-2 s measurement each. The in-bench generator uses its own LCG and a slightly different mix than `gen_data.py`, so `price_batch/100000` is not the same workload as the CLI row above.)
 
@@ -61,8 +61,8 @@ The same 11,444 rows were written to a subset CSV and run through the Rust CLI:
 | Implementation | Time for 11,444 bonds | Throughput | Speedup vs Python |
 |---|---|---|---|
 | Python baseline (1 core) | 374 - 380 ms | 30.1k - 30.6k bonds/s | 1x |
-| Rust engine, 1 thread | 25.6 - 27.5 ms | 417k - 448k bonds/s | ~14x |
-| Rust engine, 32 threads | 4.8 - 5.6 ms | 2.06M - 2.37M bonds/s | ~68 - 77x |
+| Rust engine, 1 thread | 18.4 - 19.8 ms | 579k - 623k bonds/s | ~19 - 21x |
+| Rust engine, 32 threads | 4.0 - 4.3 ms | 2.68M - 2.85M bonds/s | ~88 - 94x |
 
 The Rust side does strictly more work per bond (full risk set: Macaulay/modified duration, convexity, DV01, elasticity; business-day-adjusted pay dates), so the speedup is conservative on that axis. One bias favours Rust: Rust pricing time excludes CSV parsing, while the Python timed loop includes ISO-date and float string parsing of each row. Reported speedups are for pricing compute only, not end-to-end wall time.
 
@@ -70,10 +70,10 @@ Correctness cross-check (earlier run): on unadjusted-BDC semiannual yield-quoted
 
 ## Findings / hot spots
 
-- Schedule construction dominates compute: ~1.45 us per 10y semiannual bond versus 58 ns for a price evaluation and ~307 ns for a full yield solve (30y monthly bonds take ~20 us just to build). Single-threaded the mixed book averages ~3.6 us per bond.
-- End-to-end wall time is dominated by I/O, not pricing: at default threads pricing is ~0.04 s of a ~0.34 s run, so ~0.3 s (parse + 10-decimal formatting + write of 100k rows) is single-threaded CSV work. Further pricing speedups barely move CLI wall time; parallel parsing / faster float formatting would.
-- Small batches under-use the machine: price_batch at 1k bonds reaches 2.3M/s versus ~3.0M/s at 100k (rayon fork/join overhead and ramp-up).
-- Yield solve (~5 price evaluations' worth) is cheap relative to schedule build; caching schedules would help only if bonds are re-priced repeatedly (e.g. scenario/risk ladders).
+- Schedule construction is still the largest compute cost: ~0.93 us per 10y semiannual bond versus 52 ns for a price evaluation and ~295 ns for a full yield solve (30y monthly bonds take ~12.6 us to build). Single-threaded the mixed book averages ~2.4 us per bond.
+- End-to-end wall time is dominated by I/O, not pricing: at default threads pricing is ~0.03-0.05 s of a ~0.29 s run, so ~0.25 s (parse + 10-decimal formatting + write of 100k rows) is single-threaded CSV work. Further pricing speedups barely move CLI wall time; parallel parsing / faster float formatting would.
+- Small batches under-use the machine: price_batch at 1k bonds reaches 3.1M/s versus 4.2M/s at 100k (rayon fork/join overhead and ramp-up).
+- Caching schedules would help only if bonds are re-priced repeatedly (e.g. scenario/risk ladders).
 
 ## Methodology and caveats
 
