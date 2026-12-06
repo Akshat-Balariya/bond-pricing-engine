@@ -221,9 +221,10 @@ fn stub_period() {
         let y2 = yield_from_clean_price(&b, &s, st, clean).unwrap();
         close(y, y2, 1e-10);
     }
-    // w manual check: first flow remaining fraction = (Jul15 - May10)/(Jul15 - Mar1)
+    // w manual check (street DSC/E): remaining days / REGULAR reference period (Jan15..Jul15), not the
+    // shortened stub (Mar1..Jul15). [Corrected: earlier version divided by the stub length.]
     let f0 = &s.flows[0];
-    let w = st.days_until(f0.period_end) as f64 / f0.period_start.days_until(f0.period_end) as f64;
+    let w = st.days_until(f0.period_end) as f64 / f0.ref_start.days_until(f0.ref_end) as f64;
     let y: f64 = 0.05;
     let v: f64 = 1.0 / (1.0 + y / 2.0);
     let mut pv = 0.0;

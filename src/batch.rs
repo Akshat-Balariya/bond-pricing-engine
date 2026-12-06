@@ -44,11 +44,19 @@ fn fail(id: &str, msg: String) -> PricingResult {
 fn price_one_inner(req: &PricingRequest, cal: &Calendar) -> Result<PricingResult, String> {
     let b = &req.bond;
     b.validate().map_err(|e| e.to_string())?;
+    if i64::from(req.settle.0).abs() > 100_000_000 || i64::from(b.issue_date.0) - i64::from(req.settle.0) > 400_000 {
+        return Err(format!("settle date {} is out of the supported range", req.settle));
+    }
     if req.settle >= b.maturity {
         return Err(format!("settle date {} is not before maturity {}", req.settle, b.maturity));
     }
     let sched = build_schedule(b, cal).map_err(|e| e.to_string())?;
     let s = req.settle;
+    // A business-day-adjusted final payment (e.g. Preceding) can fall on/before settle even though
+    // settle < maturity: nothing is left to price, so report it rather than return a price of 0.
+    if sched.flows.last().map_or(true, |f| f.pay_date <= s) {
+        return Err(format!("settle date {} is on/after the final payment date", s));
+    }
     let (clean, ytm) = match req.input {
         QuoteInput::Yield(y) => {
             if !y.is_finite() || y <= -1.0 {

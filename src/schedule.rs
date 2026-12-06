@@ -81,6 +81,17 @@ impl Bond {
         if !(self.coupon_rate.is_finite() && self.coupon_rate >= 0.0) {
             return bad(format!("coupon_rate must be >= 0 and finite, got {}", self.coupon_rate));
         }
+        // Sanity bounds so absurd dates cannot overflow date arithmetic or ask for a schedule with
+        // billions of periods (DoS): |epoch day| <= 1e8 (~ year 275,000) and term <= 1000 years.
+        const MAX_DAY: i64 = 100_000_000;
+        const MAX_TERM_DAYS: i64 = 365_250;
+        let (i, m) = (i64::from(self.issue_date.0), i64::from(self.maturity.0));
+        if i.abs() > MAX_DAY || m.abs() > MAX_DAY {
+            return bad("issue/maturity date out of supported range".to_string());
+        }
+        if m - i > MAX_TERM_DAYS {
+            return bad(format!("term of {} days exceeds the supported maximum of {MAX_TERM_DAYS}", m - i));
+        }
         if self.issue_date >= self.maturity {
             return bad(format!(
                 "issue date {} must be before maturity {}",

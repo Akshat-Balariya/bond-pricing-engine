@@ -75,7 +75,11 @@ fn make_ctx(bond: &Bond, sched: &Schedule, settle: Date) -> Option<Ctx> {
         if settle >= c.period_end {
             0.0
         } else {
-            let denom = dc_days(bond.day_count, c.period_start, c.period_end);
+            // Denominator is the REGULAR (reference/quasi) period, not the stub itself: a short
+            // first stub must discount over a fraction (<1) of a regular period, otherwise a
+            // 1-day stub would be treated as a full coupon period away. Equal to the period for
+            // regular periods. For a long first stub the numerator may exceed the denominator.
+            let denom = dc_days(bond.day_count, c.ref_start, c.ref_end);
             if denom > 0.0 {
                 dc_days(bond.day_count, settle, c.period_end) / denom
             } else {
@@ -206,7 +210,12 @@ pub fn yield_from_clean_price(bond: &Bond, sched: &Schedule, settle: Date, clean
         y = 0.5 * (lo + hi);
     }
     let mut converged = false;
-    for _ in 0..100 {
+    // Safeguarded Newton (Numerical Recipes `rtsafe`): fall back to bisection whenever the Newton
+    // step leaves the bracket or does not shrink fast enough. Guarantees convergence even for
+    // extremely steep price curves where plain Newton creeps by ~1/duration per step.
+    let mut dxold = hi - lo;
+    let mut dx = dxold;
+    for _ in 0..200 {
         let (p, d1, _, _) = derivs_core(&ctx, flows, y);
         let fv = p - target;
         if fv == 0.0 {
@@ -218,10 +227,22 @@ pub fn yield_from_clean_price(bond: &Bond, sched: &Schedule, settle: Date, clean
         } else {
             hi = y;
         }
-        let mut yn = y - fv / d1;
-        if !yn.is_finite() || yn <= lo || yn >= hi {
-            yn = 0.5 * (lo + hi);
-        }
+        let newton = y - fv / d1;
+        let use_newton = d1.is_finite()
+            && d1 != 0.0
+            && newton.is_finite()
+            && newton > lo
+            && newton < hi
+            && (2.0 * fv).abs() <= (dxold * d1).abs();
+        let yn = if use_newton {
+            dxold = dx;
+            dx = fv / d1;
+            newton
+        } else {
+            dxold = dx;
+            dx = 0.5 * (hi - lo);
+            lo + dx
+        };
         let dy = (yn - y).abs();
         y = yn;
         if dy < 1e-13 || hi - lo < 1e-13 {
