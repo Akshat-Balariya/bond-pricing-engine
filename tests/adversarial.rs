@@ -232,7 +232,9 @@ fn holiday_heavy_calendar() {
             if let Some(e) = &r.error {
                 panic!("{bdc:?} settle {settle}: {e}");
             }
-            assert!(r.clean.is_finite() && r.dirty > 0.0 && r.accrued >= 0.0);
+            // Accrued may be negative when the coupon was paid early (MF/Preceding roll back to
+            // 2025-12-19 while the period runs to 2026-01-15): ex-coupon convention.
+            assert!(r.clean.is_finite() && r.dirty > 0.0 && r.accrued >= -cpn.coupon * (1.0 + 1e-12));
         }
     }
     // Enormous holiday block: 3 years of holidays must terminate and roll beyond it.

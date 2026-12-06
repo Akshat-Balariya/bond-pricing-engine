@@ -138,11 +138,7 @@ fn make(p: &Params) -> Result<Case, TestCaseError> {
         // Final payment date adjusted (Preceding) to on/before settle: nothing left to price.
         return Err(TestCaseError::reject("settle on/after final payment date"));
     }
-    // Known limitation (documented in report): settling after a period end whose (business-day
-    // adjusted) payment is still pending discounts later flows from a full period away.
-    if sched.flows.iter().any(|f| f.period_end <= settle && settle < f.pay_date) {
-        return Err(TestCaseError::reject("settle inside a payment-lag window"));
-    }
+    // Payment-lag windows (pending or early-paid coupons) are priced too: see pricing.rs CONTRACT.
     Ok(Case { bond, sched, settle, y: p.y })
 }
 
@@ -154,48 +150,125 @@ fn rel_close(a: f64, b: f64, tol: f64) -> bool {
 // Independent slow reference pricer: explicit loop, powf, plain day-count helpers.
 // ---------------------------------------------------------------------------------------------
 
-fn ref_dirty(b: &Bond, s: &Schedule, settle: Date, y: f64) -> f64 {
+fn ref_dirty(b: &Bond, s: &Schedule, settle: Date, y: f64) -> Option<f64> {
     let fut: Vec<_> = s.flows.iter().filter(|c| c.pay_date > settle).collect();
     let scale = 100.0 / b.face;
     if b.freq == Frequency::AtMaturity {
         let dc = if b.day_count == DayCount::ActActICMA { DayCount::ActActISDA } else { b.day_count };
-        return fut.iter().map(|c| (c.coupon + c.principal) * (1.0 + y).powf(-year_fraction(dc, settle, c.pay_date))).sum::<f64>() * scale;
+        return Some(fut.iter().map(|c| (c.coupon + c.principal) * (1.0 + y).powf(-year_fraction(dc, settle, c.pay_date))).sum::<f64>() * scale);
     }
     let f = b.freq.per_year() as f64;
-    let c0 = fut[0];
-    let days = |a: Date, e: Date| -> f64 {
-        match b.day_count {
-            DayCount::Thirty360US | DayCount::Thirty360E => day_count(b.day_count, a, e) as f64,
-            _ => a.days_until(e) as f64,
-        }
-    };
-    // regular (reference) period is the denominator: correct for short stubs too
-    let w = if settle >= c0.period_end { 0.0 } else { days(settle, c0.period_end) / days(c0.ref_start, c0.ref_end) };
-    let mut tot = 0.0;
-    for (k, c) in fut.iter().enumerate() {
-        tot += (c.coupon + c.principal) * (1.0 + y / f).powf(-(w + k as f64));
+    let fl = &s.flows;
+    // Absolute period-time axis: T(period_end_i) = sum of period lengths up to i.
+    let mut t_end = Vec::with_capacity(fl.len());
+    let mut acc = 0.0;
+    for i in 0..fl.len() {
+        acc += ref_periods(b, s, i, fl[i].period_start, fl[i].period_end)?;
+        t_end.push(acc);
     }
-    tot * scale
+    // Period containing settle (or none if settle >= maturity).
+    let p = fl.iter().position(|c| c.period_end > settle);
+    let t_settle = match p {
+        Some(p) => t_end[p] - ref_periods(b, s, p, settle, fl[p].period_end)?,
+        None => f64::INFINITY,
+    };
+    let mut tot = 0.0;
+    for c in fl.iter().filter(|c| c.pay_date > settle) {
+        let i = fl.iter().position(|x| x.period_end == c.period_end).unwrap();
+        // pending coupons (period ended, still unpaid) are due now: exponent 0
+        let e = if c.period_end <= settle { 0.0 } else { t_end[i] - t_settle };
+        tot += (c.coupon + c.principal) * (1.0 + y / f).powf(-e);
+    }
+    Some(tot * scale)
 }
 
-fn ref_accrued(b: &Bond, s: &Schedule, settle: Date) -> f64 {
+/// Naive quasi-period measure of [a, b] inside period i (in regular periods). Quasi dates for a
+/// long first period are rebuilt by stepping back from the period end; returns None when that
+/// reconstruction does not reproduce the engine's `ref_start` (oracle not applicable).
+fn ref_periods(b: &Bond, s: &Schedule, i: usize, a: Date, e: Date) -> Option<f64> {
+    let c = &s.flows[i];
+    let fpy = b.freq.per_year();
+    let frac = |qs: Date, qe: Date, x0: Date, x1: Date| -> f64 {
+        let x0 = x0.max(qs);
+        let x1 = x1.min(qe);
+        if x1 <= x0 {
+            return 0.0;
+        }
+        match b.day_count {
+            DayCount::Thirty360US | DayCount::Thirty360E => {
+                let big_e = 360.0 / fpy as f64;
+                let pos = |x: Date| if x >= qe { big_e } else { (day_count(b.day_count, qs, x) as f64).max(0.0).min(big_e) };
+                (pos(x1) - pos(x0)) / big_e
+            }
+            _ => x0.days_until(x1) as f64 / qs.days_until(qe) as f64,
+        }
+    };
+    let mut quasi = vec![(c.ref_start, c.ref_end)];
+    if c.ref_end != c.period_end {
+        let step = 12 / fpy as i32;
+        let back = |j: i32| {
+            let d = c.period_end.add_months(-j * step);
+            if c.period_end.is_end_of_month() {
+                let (yy, mm, _) = d.ymd();
+                Date::from_ymd(yy, mm, days_in_month(yy, mm)).unwrap()
+            } else {
+                d
+            }
+        };
+        quasi.clear();
+        let mut j = 0;
+        loop {
+            quasi.push((back(j + 1), back(j)));
+            if back(j + 1) <= c.period_start {
+                break;
+            }
+            j += 1;
+        }
+        if quasi.last().unwrap().0 != c.ref_start {
+            return None;
+        }
+    }
+    // dates before the first quasi period (pre-issue settles) are outside the oracle's scope
+    if a < quasi.last().unwrap().0 {
+        return None;
+    }
+    Some(quasi.iter().map(|&(qs, qe)| frac(qs, qe, a, e)).sum::<f64>())
+}
+
+fn ref_accrued(b: &Bond, s: &Schedule, settle: Date) -> Option<f64> {
     if b.freq == Frequency::AtMaturity {
-        return 0.0;
+        return Some(0.0);
     }
-    let c = match s.flows.iter().find(|c| c.pay_date > settle) {
-        Some(c) => c,
-        None => return 0.0,
+    let fl = &s.flows;
+    let accrual = |i: usize| -> Option<f64> {
+        let c = &fl[i];
+        if settle <= c.period_start {
+            return Some(0.0);
+        }
+        let e = settle.min(c.period_end);
+        let yf = match b.day_count {
+            DayCount::ActActICMA if c.ref_end == c.period_end => {
+                year_fraction_icma(c.period_start, e, c.ref_start, c.ref_end, b.freq.per_year())
+            }
+            DayCount::ActActICMA => ref_periods(b, s, i, c.period_start, e)? / b.freq.per_year() as f64,
+            dc => year_fraction(dc, c.period_start, e),
+        };
+        Some(b.coupon_rate * c.notional * yf)
     };
-    if settle <= c.period_start {
-        return 0.0;
+    let mut acc = 0.0;
+    for (i, c) in fl.iter().enumerate() {
+        let paid = c.pay_date <= settle;
+        let ended = c.period_end <= settle;
+        let started = c.period_start < settle;
+        if !paid && ended {
+            acc += c.coupon; // pending, owed to buyer
+        } else if !paid && started {
+            acc += accrual(i)?; // current period
+        } else if paid && !ended {
+            acc -= c.coupon - accrual(i)?; // paid early: unearned part back to the buyer
+        }
     }
-    let e = settle.min(c.period_end);
-    let yf = if b.day_count == DayCount::ActActICMA {
-        year_fraction_icma(c.period_start, e, c.ref_start, c.ref_end, b.freq.per_year())
-    } else {
-        year_fraction(b.day_count, c.period_start, e)
-    };
-    b.coupon_rate * c.notional * yf * 100.0 / b.face
+    Some(acc * 100.0 / b.face)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -255,13 +328,20 @@ fn prop_clean_plus_accrued_is_dirty_and_accrued_bounded() {
         let dirty = dirty_price_from_yield(b, s, c.settle, c.y);
         let acc = accrued_interest(b, s, c.settle);
         prop_assert!(rel_close(clean + acc, dirty, 1e-12), "{clean}+{acc} != {dirty}");
-        prop_assert!(acc >= 0.0 && acc.is_finite());
+        prop_assert!(acc.is_finite());
         if b.freq == Frequency::AtMaturity {
             prop_assert!(acc == 0.0);
         } else {
-            let cur = s.flows.iter().find(|f| f.pay_date > c.settle).unwrap();
-            let one_coupon = cur.coupon * 100.0 / b.face;
-            prop_assert!(acc <= one_coupon * (1.0 + 1e-9) + 1e-12, "accrued {acc} exceeds coupon {one_coupon} ({cur:?})");
+            // Upper bound: coupons of unpaid periods that have started (pending + current).
+            // Lower bound: minus coupons already paid for periods that have not ended (early pay).
+            let k = 100.0 / b.face;
+            let hi: f64 = s.flows.iter().filter(|f| f.pay_date > c.settle && f.period_start < c.settle).map(|f| f.coupon * k).sum();
+            let lo: f64 = s.flows.iter().filter(|f| f.pay_date <= c.settle && f.period_end > c.settle).map(|f| f.coupon * k).sum();
+            prop_assert!(acc <= hi * (1.0 + 1e-9) + 1e-12, "accrued {acc} exceeds unpaid started coupons {hi}");
+            prop_assert!(acc >= -lo * (1.0 + 1e-9) - 1e-12, "accrued {acc} below -early-paid coupons {lo}");
+            if lo == 0.0 {
+                prop_assert!(acc >= 0.0, "negative accrued {acc} without an early-paid coupon");
+            }
         }
         Ok(())
     });
@@ -273,9 +353,13 @@ fn prop_matches_independent_reference() {
         let c = make(&p)?;
         let (b, s) = (&c.bond, &c.sched);
         let want = ref_dirty(b, s, c.settle, c.y);
+        let wa = ref_accrued(b, s, c.settle);
+        let (want, wa) = match (want, wa) {
+            (Some(w), Some(a)) => (w, a),
+            _ => return Err(TestCaseError::reject("outside oracle scope")),
+        };
         let got = dirty_price_from_yield(b, s, c.settle, c.y);
         prop_assert!(rel_close(got, want, 1e-9), "dirty {got} vs ref {want}");
-        let wa = ref_accrued(b, s, c.settle);
         let ga = accrued_interest(b, s, c.settle);
         prop_assert!(rel_close(ga, wa, 1e-9), "accrued {ga} vs ref {wa}");
         Ok(())
@@ -432,9 +516,7 @@ fn prop_risk_consistency() {
         // durations bounded by time to maturity for non-negative yield
         let ttm = c.settle.days_until(b.maturity) as f64 / 365.0;
         prop_assert!(r.macaulay >= 0.0);
-        // (off-grid first_coupon yields irregular 2nd periods that the period-count exponent
-        // cannot represent; durations are only bounded for grid-aligned schedules)
-        prop_assume!(b.first_coupon.is_none());
+        // (holds for off-grid first_coupon too now that irregular 2nd periods count as tau < 1)
         prop_assert!(r.macaulay <= ttm * 1.02 + 0.1, "macaulay {} > ttm {}", r.macaulay, ttm);
         if c.y >= 0.0 {
             prop_assert!(r.modified <= ttm * 1.02 + 0.1, "modified {} > ttm {}", r.modified, ttm);
